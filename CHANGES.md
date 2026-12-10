@@ -7,6 +7,15 @@ and **how the bitrate is chosen** (cap / ratio / quality, with an honest HDR gua
 Upstream MIT license is unchanged (see `LICENSE`). Upstream commit at fork time:
 see git tag `baseline`.
 
+## Release build
+
+`app/build.gradle.kts` reads `keystore.properties` (git-ignored):
+`storeFile`, `storePassword`, `keyAlias`, `keyPassword`. Without it,
+`assembleRelease` produces an unsigned APK. The key generated for this fork is
+`keystore/compressedge-release.jks`; **back it up** — losing it means a new
+signature and an uninstall/reinstall for every user. See
+`keystore.properties.example`.
+
 ## What is new
 
 ### 1. In-place replacement (`pipeline/`)
@@ -165,9 +174,9 @@ Honor 24129PN74C (Snapdragon 8 Elite, Android 16 / API 36), debug build:
 | Result screen, batch of 3 | "23.3 MB -> 16.6 MB (-28%)", in-place notice, no false failure |
 | Share from result | system chooser opens with a video preview, no permission denial |
 
-## Testing hooks (debug builds only)
+## Testing hooks (debug and release)
 
-`MainActivity` accepts two extras used by adb automation:
+`MainActivity` accepts these extras used by adb automation:
 
 ```bash
 adb shell am start -n compressedge.joshattic.us/.MainActivity \
@@ -176,13 +185,15 @@ adb shell am start -n compressedge.joshattic.us/.MainActivity \
   --ez debug_start true
 ```
 
-- `debug_start` starts the background run without a UI tap.
+- `debug_start` (alias `cli_start`) starts the run without a UI tap.
+- Only honoured when the activity was launched by adb shell (uid 2000) or root
+  (uid 0); a normal app cannot forge that uid.
 - For batches, `-a android.intent.action.SEND_MULTIPLE` with
   `--esa android.intent.extra.STREAM "uri1,uri2,uri3"` (the app also accepts a
   String[] for this).
 
-Force-stop the app before each adb run: while the device is locked, an intent
-delivered to an existing paused instance is queued until the activity resumes.
+Force-stop the app before each adb run: an already-running instance keeps the
+launcher uid and the intent is delivered to the paused instance.
 
 ## Known limits
 

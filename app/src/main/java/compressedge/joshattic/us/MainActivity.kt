@@ -27,9 +27,21 @@ class MainActivity : ComponentActivity() {
             .filter { it.toString().isNotBlank() }
     }
 
+    /**
+     * CLI auto-start is restricted to adb shell (uid 2000) and root (uid 0).
+     * A normal app cannot forge the launched-from uid. Force-stop the app first:
+     * an already-running instance keeps the uid of its original launcher.
+     */
+    private fun isShellOrRootLaunch(): Boolean {
+        val uid = launchedFromUid
+        return uid == 0 || uid == 2000
+    }
+
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
-        val autoStart = BuildConfig.DEBUG && intent.getBooleanExtra("debug_start", false)
+        val wantsAutoStart = intent.getBooleanExtra("debug_start", false) ||
+            intent.getBooleanExtra("cli_start", false)
+        val autoStart = wantsAutoStart && isShellOrRootLaunch()
 
         if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("video/") == true) {
             val uri = runCatching {
