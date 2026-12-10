@@ -173,12 +173,16 @@ Honor 24129PN74C (Snapdragon 8 Elite, Android 16 / API 36), debug build:
 | Final build smoke, 90° HLG | 5.6 MB -> 4.66 MB, Main10 HLG, portrait 1080x1920 with no rotation side data |
 | Result screen, batch of 3 | "23.3 MB -> 16.6 MB (-28%)", in-place notice, no false failure |
 | Share from result | system chooser opens with a video preview, no permission denial |
+| Release build, CLI | `cli_start` on the release APK: 14.3 MB -> 6.1 MB, `autoStart=true`, no `DEBUGGABLE` flag |
 
 ## Testing hooks (debug and release)
 
 `MainActivity` accepts these extras used by adb automation:
 
 ```bash
+# once per boot / install: allow CLI auto-start
+adb shell settings put global compressedge_cli 1
+
 adb shell am start -n compressedge.joshattic.us/.MainActivity \
   -a android.intent.action.SEND -t video/mp4 \
   --eu android.intent.extra.STREAM content://media/external/video/media/<id> \
@@ -186,8 +190,11 @@ adb shell am start -n compressedge.joshattic.us/.MainActivity \
 ```
 
 - `debug_start` (alias `cli_start`) starts the run without a UI tap.
-- Only honoured when the activity was launched by adb shell (uid 2000) or root
-  (uid 0); a normal app cannot forge that uid.
+- Honoured when the activity was launched by adb shell (uid 2000) / root (uid 0),
+  or when the global `compressedge_cli` flag is 1. The flag is writable only
+  with `WRITE_SECURE_SETTINGS` (adb shell); a normal app cannot set it.
+  Some ROMs report `launchedFromUid = -1` inside `onCreate`, hence the flag.
+  Disable with `adb shell settings put global compressedge_cli 0`.
 - For batches, `-a android.intent.action.SEND_MULTIPLE` with
   `--esa android.intent.extra.STREAM "uri1,uri2,uri3"` (the app also accepts a
   String[] for this).

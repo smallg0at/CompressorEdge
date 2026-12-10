@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -28,20 +29,29 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * CLI auto-start is restricted to adb shell (uid 2000) and root (uid 0).
-     * A normal app cannot forge the launched-from uid. Force-stop the app first:
-     * an already-running instance keeps the uid of its original launcher.
+     * CLI auto-start is allowed for adb shell (uid 2000) / root (uid 0). Some
+     * ROMs report getLaunchedFromUid() as -1 inside onCreate, so a global flag
+     * writable only by shell (WRITE_SECURE_SETTINGS) is accepted too:
+     *   adb shell settings put global compressedge_cli 1
      */
-    private fun isShellOrRootLaunch(): Boolean {
+    private fun isCliAllowed(): Boolean {
         val uid = launchedFromUid
-        return uid == 0 || uid == 2000
+        if (uid == 0 || uid == 2000) return true
+        return runCatching {
+            Settings.Global.getInt(contentResolver, "compressedge_cli", 0) == 1
+        }.getOrDefault(false)
     }
 
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
         val wantsAutoStart = intent.getBooleanExtra("debug_start", false) ||
             intent.getBooleanExtra("cli_start", false)
-        val autoStart = wantsAutoStart && isShellOrRootLaunch()
+        val autoStart = wantsAutoStart && isCliAllowed()
+        android.util.Log.i(
+            "CEFlow",
+            "share action=${intent.action} debug_start=${intent.getBooleanExtra("debug_start", false)} " +
+                "cli_start=${intent.getBooleanExtra("cli_start", false)} uid=$launchedFromUid autoStart=$autoStart",
+        )
 
         if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("video/") == true) {
             val uri = runCatching {
