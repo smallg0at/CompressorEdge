@@ -2,6 +2,7 @@ package compressedge.joshattic.us.ui
 
 import compressedge.joshattic.us.ui.components.WhatsNewDialog
 import android.Manifest
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -190,6 +191,15 @@ fun CompressorApp(viewModel: CompressorViewModel) {
     }
 
     fun startCompressionFlow() {
+        if (state.inPlaceReplace && !compressedge.joshattic.us.utils.AllFilesAccess.isGranted()) {
+            Toast.makeText(
+                context,
+                "In-place replacement needs \"All files access\". Grant it, or switch to \"Save as copy\".",
+                Toast.LENGTH_LONG
+            ).show()
+            context.startActivity(compressedge.joshattic.us.utils.AllFilesAccess.requestIntent(context))
+            return
+        }
         if (!state.backgroundCompressionPrompted) {
             showBackgroundCompressionDialog = true
         } else if (state.backgroundCompressionEnabled) {
@@ -207,6 +217,9 @@ fun CompressorApp(viewModel: CompressorViewModel) {
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "video/mp4"
                 putExtra(Intent.EXTRA_STREAM, contentUri)
+                // The chooser reads the URI for its preview before a target is
+                // picked; ClipData carries the grant to that preview.
+                clipData = ClipData.newRawUri("video", contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(shareIntent, shareVideoTitle))
@@ -236,6 +249,9 @@ fun CompressorApp(viewModel: CompressorViewModel) {
             val shareIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                 type = "video/mp4"
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, contentUris)
+                val clip = ClipData.newRawUri("video", contentUris.first())
+                contentUris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
+                clipData = clip
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(Intent.createChooser(shareIntent, shareVideoTitle))
@@ -393,7 +409,7 @@ fun CompressorApp(viewModel: CompressorViewModel) {
                             AnimatedContent(
                                 targetState = when {
                                     state.selectedUri == null -> 0
-                                    state.compressedUri != null || state.error != null -> 2
+                                    state.error != null || state.runFinished -> 2
                                     else -> 1
                                 },
                                 transitionSpec = {
@@ -417,12 +433,6 @@ fun CompressorApp(viewModel: CompressorViewModel) {
                                                 state = state,
                                                 onBack = { viewModel.reset() },
                                                 onSaveAnyway = { /* No-op for actual errors */ }
-                                            )
-                                        } else if (state.compressedSize > state.totalOriginalSizeBatch && !forceShowResult) {
-                                            CompressionFailedScreen(
-                                                state = state,
-                                                onBack = { viewModel.reset() },
-                                                onSaveAnyway = { forceShowResult = true }
                                             )
                                         } else {
                                             ResultScreen(
@@ -500,3 +510,4 @@ fun CompressorApp(viewModel: CompressorViewModel) {
         )
     }
 }
+

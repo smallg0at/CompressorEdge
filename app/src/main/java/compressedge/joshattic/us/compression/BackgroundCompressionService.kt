@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
@@ -26,6 +27,10 @@ import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import compressedge.joshattic.us.MainActivity
 import compressedge.joshattic.us.R
+import compressedge.joshattic.us.model.FailedInfo
+import compressedge.joshattic.us.model.SkippedInfo
+import compressedge.joshattic.us.pipeline.InPlaceProcessor
+import compressedge.joshattic.us.utils.WakeGuard
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +89,14 @@ class BackgroundCompressionService : Service() {
         createNotificationChannel()
     }
 
+    private fun acquireWakeLock() {
+        WakeGuard.acquire(this)
+    }
+
+    private fun releaseWakeLock() {
+        WakeGuard.release()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_START) {
             startCompression(intent)
@@ -99,6 +112,7 @@ class BackgroundCompressionService : Service() {
         progressJob = null
         transformer?.cancel()
         transformer = null
+        releaseWakeLock()
         scope.cancel()
         super.onDestroy()
     }
@@ -127,6 +141,7 @@ class BackgroundCompressionService : Service() {
         }
         val originalSize = intent.getLongExtra(EXTRA_ORIGINAL_SIZE, 0L)
         BackgroundCompressionManager.setRunning(originalSize)
+        acquireWakeLock()
 
         val params = CompressionExecutor.Params(
             inputUri = Uri.parse(inputUriString),
@@ -150,7 +165,7 @@ class BackgroundCompressionService : Service() {
         transformer = CompressionExecutor.execute(
             applicationContext,
             params,
-            onCompleted = { finalSize ->
+            onCompleted = { finalSize, _ ->
                 val uri = Uri.fromFile(File(path))
                 BackgroundCompressionManager.complete(uri, finalSize)
                 finishCompression(getString(R.string.notification_bg_done))
@@ -188,6 +203,7 @@ class BackgroundCompressionService : Service() {
         progressJob?.cancel()
         progressJob = null
         transformer = null
+        releaseWakeLock()
         if (notificationText != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
                 showDoneLiveUpdate(notificationText)
@@ -416,59 +432,106 @@ class BackgroundCompressionService : Service() {
             )
         }
 
+        acquireWakeLock()
+
         progressJob = scope.launch(Dispatchers.IO) {
-            var anyErrors = false
+            val skipped = BackgroundCompressionManager.pendingSkipped.toMutableList()
+            val failed = BackgroundCompressionManager.pendingFailed.toMutableList()
             var lastUri: Uri? = null
             val completedUris = mutableListOf<Uri>()
+            val completedSizes = mutableListOf<Long>()
 
             for ((index, params) in batch.withIndex()) {
                 if (!isActive || cancelled) break
+                val displayName = params.sourcePath?.let { File(it).name }
+                    ?: params.inputUri.lastPathSegment
+                    ?: "Video ${index + 1}"
 
                 try {
-                    val finalSize = CompressionExecutor.executeSuspend(applicationContext, params) { holder, _ ->
+                    val exportResult = CompressionExecutor.executeSuspend(applicationContext, params) { holder, _ ->
                         val overallProgress = (index.toFloat() + (holder.progress / 100f)) / batch.size.toFloat()
-                        
+
                         val currentOutputSize = if (File(params.outputPath).exists()) File(params.outputPath).length() else 0L
                         BackgroundCompressionManager.updateProgress(overallProgress, currentOutputSize, params.inputUri, index)
-                        
+
                         val currentPercent = (overallProgress * 100).toInt()
                         if (currentPercent != lastProgressPercent) {
                             lastProgressPercent = currentPercent
                             updateNotification(currentPercent)
                         }
                     }
-                    
-                    val uri = Uri.fromFile(File(params.outputPath))
-                    lastUri = uri
-                    completedUris.add(uri)
+
+                    if (params.inPlace) {
+                        val sourcePath = params.sourcePath
+                        val tech = params.sourceTech
+                        if (sourcePath == null || tech == null) {
+                            throw IllegalStateException("In-place parameters are incomplete")
+                        }
+                        val sourceFile = File(sourcePath)
+                        val outcome = InPlaceProcessor.replace(
+                            applicationContext,
+                            InPlaceProcessor.Request(
+                                source = sourceFile,
+                                temp = File(params.outputPath),
+                                sourceTech = tech,
+                                expectedWidth = params.expectedWidth,
+                                expectedHeight = params.expectedHeight,
+                                expectedRotation = params.expectedRotation,
+                                expectedTenBit = params.expectedTenBit,
+                                expectedHdr = params.expectedHdr,
+                                toneMappedSdr = params.forceSdr && params.isHdr,
+                            ),
+                            exportResult.videoEncoderName,
+                        )
+                        Log.i(
+                            "CEFlow",
+                            "bg in-place $displayName -> $outcome encoder=${exportResult.videoEncoderName}"
+                        )
+                        when (outcome) {
+                            is InPlaceProcessor.Result.Replaced -> {
+                                val uri = Uri.fromFile(sourceFile)
+                                lastUri = uri
+                                completedUris.add(uri)
+                                completedSizes.add(outcome.size)
+                            }
+                            is InPlaceProcessor.Result.Skipped -> {
+                                skipped.add(SkippedInfo(displayName, outcome.reason))
+                            }
+                            is InPlaceProcessor.Result.Failed -> {
+                                failed.add(FailedInfo(displayName, outcome.message))
+                            }
+                        }
+                    } else {
+                        val outFile = File(params.outputPath)
+                        val size = if (outFile.exists()) outFile.length() else exportResult.fileSizeBytes
+                        val uri = Uri.fromFile(outFile)
+                        lastUri = uri
+                        completedUris.add(uri)
+                        completedSizes.add(size)
+                        Log.i("CEFlow", "bg save-as $displayName -> $size encoder=${exportResult.videoEncoderName}")
+                    }
                 } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) break
                     val errorMsg = if (e is androidx.media3.transformer.ExportException) {
                         CompressionExecutor.errorMessage(applicationContext, e)
                     } else {
                         e.localizedMessage ?: getString(R.string.error_unknown)
                     }
-                    if (e !is kotlinx.coroutines.CancellationException) {
-                        BackgroundCompressionManager.fail(errorMsg, e.stackTraceToString())
-                        updateNotification(0)
-                    }
-                    anyErrors = true
-                    break
+                    failed.add(FailedInfo(displayName, errorMsg))
                 }
             }
 
-            if (!anyErrors && isActive && !cancelled) {
-                val totalOutputSize = completedUris.sumOf { File(it.path!!).length() }
+            if (isActive && !cancelled) {
                 BackgroundCompressionManager.complete(
-                    lastUri ?: Uri.parse(""),
-                    totalOutputSize,
-                    completedUris
+                    lastUri,
+                    completedSizes.sum(),
+                    completedUris,
+                    skipped,
+                    failed,
                 )
-                stopForeground(true)
-                stopSelf()
-            } else {
-                stopForeground(true)
-                stopSelf()
             }
+            stopForeground(true)
+            stopSelf()
         }
     }
 
@@ -486,3 +549,4 @@ class BackgroundCompressionService : Service() {
         }
     }
 }
+

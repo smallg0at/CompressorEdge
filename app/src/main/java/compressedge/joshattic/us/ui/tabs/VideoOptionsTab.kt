@@ -44,6 +44,7 @@ import java.util.Locale
 fun VideoOptionsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
     val scrollState = rememberScrollState()
     val haptics = LocalHapticFeedback.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     
     Column(
         modifier = Modifier
@@ -60,142 +61,287 @@ fun VideoOptionsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
                 modifier = Modifier.padding(bottom = 12.dp)
             )
 
-            if (state.isBatchMode) {
-                var sliderValue by remember { mutableFloatStateOf(state.globalTargetSizePercentage) }
-                var isUserInteracting by remember { mutableStateOf(false) }
-
-                LaunchedEffect(state.globalTargetSizePercentage) {
-                    if (!isUserInteracting) {
-                        sliderValue = state.globalTargetSizePercentage
-                    }
-                }
-
-                LaunchedEffect(sliderValue) {
-                    if (isUserInteracting) {
-                        delay(150)
-                        viewModel.setGlobalTargetSizePercentage(sliderValue)
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "Target Percentage",
+                        "In-place replacement",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "${sliderValue.toInt()}%",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
+                        if (state.inPlaceReplace)
+                            "Replace the original file; name, path, timestamps and MP4 metadata stay identical."
+                        else
+                            "Keep the original untouched and save a compressed copy.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-
-                Slider(
-                    value = sliderValue,
-                    onValueChange = { value ->
-                        isUserInteracting = true
-                        sliderValue = kotlin.math.round(value)
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    onValueChangeFinished = {
-                        isUserInteracting = false
-                        viewModel.setGlobalTargetSizePercentage(sliderValue)
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    valueRange = 10f..100f,
-                    steps = 17 // Every 5%
+                androidx.compose.material3.Switch(
+                    checked = state.inPlaceReplace,
+                    onCheckedChange = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.setInPlaceReplace(it)
+                    }
                 )
-            } else {
-                var sliderValue by remember { mutableFloatStateOf(state.targetSizeMb) }
-                var isUserInteracting by remember { mutableStateOf(false) }
-                
-                LaunchedEffect(state.targetSizeMb) {
-                    if (!isUserInteracting) {
-                        sliderValue = state.targetSizeMb
-                    }
-                }
+            }
 
-                LaunchedEffect(sliderValue) {
-                    if (isUserInteracting) {
-                        delay(150)
-                        viewModel.setTargetSizePreview(sliderValue)
-                    }
-                }
-
+            if (state.inPlaceReplace && !compressedge.joshattic.us.utils.AllFilesAccess.isGranted()) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        stringResource(R.string.target_size),
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.Bold
+                        "Needs \"All files access\" to replace files in place.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
                     )
-                    Text(
-                        if (sliderValue >= 1024) String.format(Locale.US, "%.2f GB", sliderValue / 1024f) else String.format(Locale.US, "%.1f MB", sliderValue), 
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                
-                val originalMb = if (state.originalSize > 0) state.originalSize.toFloat() / (1024f * 1024f) else 100f
-                val minSize = 0.5f
-                val maxSize = maxOf(originalMb, sliderValue, state.targetSizeMb, 1f)
-                
-                val sliderFraction = if (maxSize > minSize && sliderValue > 0f) {
-                    (kotlin.math.ln(sliderValue.coerceAtLeast(minSize) / minSize) / kotlin.math.ln(maxSize / minSize)).toFloat().coerceIn(0f, 1f)
-                } else {
-                    0.5f
-                }
-
-                Slider(
-                    value = sliderFraction,
-                    onValueChange = { fraction ->
-                        isUserInteracting = true
-                        val calculatedSize = minSize * kotlin.math.exp(fraction * kotlin.math.ln(maxSize / minSize)).toFloat()
-                        
-                        val roundedSize = when {
-                            fraction >= 0.995f -> maxSize
-                            calculatedSize < 2.5f -> kotlin.math.round(calculatedSize * 10f) / 10f
-                            calculatedSize < 10f -> kotlin.math.round(calculatedSize * 2f) / 2f
-                            calculatedSize < 50f -> kotlin.math.round(calculatedSize)
-                            calculatedSize < 200f -> kotlin.math.round(calculatedSize / 5f) * 5f
-                            else -> kotlin.math.round(calculatedSize / 10f) * 10f
-                        }.coerceIn(minSize, maxSize)
-
-                        if (sliderValue != roundedSize) {
-                            sliderValue = roundedSize
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    androidx.compose.material3.TextButton(
+                        onClick = {
+                            val ctx = context
+                            ctx.startActivity(compressedge.joshattic.us.utils.AllFilesAccess.requestIntent(ctx))
                         }
-                    },
-                    onValueChangeFinished = {
-                        isUserInteracting = false
-                        viewModel.setTargetSize(sliderValue)
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    },
-                    valueRange = 0f..1f,
-                    steps = 0
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(stringResource(R.string.slider_less_space), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                    Text(stringResource(R.string.slider_balanced), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
-                    Text(stringResource(R.string.slider_high_quality), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                    ) { Text("Grant", fontWeight = FontWeight.Bold) }
                 }
             }
 
-            
             Spacer(modifier = Modifier.height(16.dp))
-            
+
+            Text(
+                "Bitrate mode",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold
+            )
+            Column(
+                modifier = Modifier.padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    compressedge.joshattic.us.ui.components.SelectionChip(
+                        selected = state.bitrateMode == compressedge.joshattic.us.policy.BitrateMode.CAP,
+                        onClick = { viewModel.setBitrateMode(compressedge.joshattic.us.policy.BitrateMode.CAP) },
+                        label = "Resolution cap"
+                    )
+                    compressedge.joshattic.us.ui.components.SelectionChip(
+                        selected = state.bitrateMode == compressedge.joshattic.us.policy.BitrateMode.RATIO,
+                        onClick = { viewModel.setBitrateMode(compressedge.joshattic.us.policy.BitrateMode.RATIO) },
+                        label = "Ratio"
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    compressedge.joshattic.us.ui.components.SelectionChip(
+                        selected = state.bitrateMode == compressedge.joshattic.us.policy.BitrateMode.QUALITY,
+                        onClick = { viewModel.setBitrateMode(compressedge.joshattic.us.policy.BitrateMode.QUALITY) },
+                        label = "Quality"
+                    )
+                    compressedge.joshattic.us.ui.components.SelectionChip(
+                        selected = state.bitrateMode == compressedge.joshattic.us.policy.BitrateMode.TARGET_SIZE,
+                        onClick = { viewModel.setBitrateMode(compressedge.joshattic.us.policy.BitrateMode.TARGET_SIZE) },
+                        label = "Target size"
+                    )
+                }
+            }
+
+            when (state.bitrateMode) {
+                compressedge.joshattic.us.policy.BitrateMode.CAP -> {
+                    Text(
+                        "${compressedge.joshattic.us.policy.BitratePolicy.capLabel(state.originalWidth, state.originalHeight)} cap: " +
+                            "${compressedge.joshattic.us.policy.BitratePolicy.mbps(compressedge.joshattic.us.policy.BitratePolicy.capBps(state.originalWidth.takeIf { it > 0 } ?: 1920, state.originalHeight.takeIf { it > 0 } ?: 1080))}" +
+                            ". Files already within 1.3x are skipped.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+
+                compressedge.joshattic.us.policy.BitrateMode.RATIO -> {
+                    var ratio by remember { mutableFloatStateOf(state.globalTargetSizePercentage) }
+                    LaunchedEffect(state.globalTargetSizePercentage) { ratio = state.globalTargetSizePercentage }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Share of source bitrate", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                        Text("${ratio.toInt()}%", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = ratio,
+                        onValueChange = { ratio = kotlin.math.round(it) },
+                        onValueChangeFinished = { viewModel.setGlobalTargetSizePercentage(ratio) },
+                        valueRange = 10f..100f,
+                        steps = 17
+                    )
+                    Text("Share of the source bitrate. HDR sources get 1.2x.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                compressedge.joshattic.us.policy.BitrateMode.QUALITY -> {
+                    Row(
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        compressedge.joshattic.us.policy.QualityTier.entries.forEach { tier ->
+                            compressedge.joshattic.us.ui.components.SelectionChip(
+                                selected = state.qualityTier == tier,
+                                onClick = { viewModel.setQualityTier(tier) },
+                                label = tier.name.lowercase().replaceFirstChar { it.uppercase() }
+                            )
+                        }
+                    }
+                    val outputIsHevc = state.videoCodec == androidx.media3.common.MimeTypes.VIDEO_H265 ||
+                        state.originalIsHdr || state.originalBitDepth > 8
+                    Text(
+                        if (outputIsHevc) {
+                            "Bits-per-pixel target, the predictable alternative to CQ. HEVC: 0.05 / 0.08 / 0.12 bpp."
+                        } else {
+                            "Bits-per-pixel target, the predictable alternative to CQ. H.264: 0.08 / 0.12 / 0.18 bpp."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+
+                compressedge.joshattic.us.policy.BitrateMode.TARGET_SIZE -> {
+                    if (state.isBatchMode) {
+                        var sliderValue by remember { mutableFloatStateOf(state.globalTargetSizePercentage) }
+                        var isUserInteracting by remember { mutableStateOf(false) }
+
+                        LaunchedEffect(state.globalTargetSizePercentage) {
+                            if (!isUserInteracting) sliderValue = state.globalTargetSizePercentage
+                        }
+                        LaunchedEffect(sliderValue) {
+                            if (isUserInteracting) {
+                                delay(150)
+                                viewModel.setGlobalTargetSizePercentage(sliderValue)
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Target Percentage", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Text("${sliderValue.toInt()}%", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                        }
+                        Slider(
+                            value = sliderValue,
+                            onValueChange = { value ->
+                                isUserInteracting = true
+                                sliderValue = kotlin.math.round(value)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
+                            onValueChangeFinished = {
+                                isUserInteracting = false
+                                viewModel.setGlobalTargetSizePercentage(sliderValue)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
+                            valueRange = 10f..100f,
+                            steps = 17
+                        )
+                    } else {
+                        var sliderValue by remember { mutableFloatStateOf(state.targetSizeMb) }
+                        var isUserInteracting by remember { mutableStateOf(false) }
+
+                        LaunchedEffect(state.targetSizeMb) {
+                            if (!isUserInteracting) sliderValue = state.targetSizeMb
+                        }
+                        LaunchedEffect(sliderValue) {
+                            if (isUserInteracting) {
+                                delay(150)
+                                viewModel.setTargetSizePreview(sliderValue)
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(stringResource(R.string.target_size), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                            Text(
+                                if (sliderValue >= 1024) String.format(Locale.US, "%.2f GB", sliderValue / 1024f)
+                                else String.format(Locale.US, "%.1f MB", sliderValue),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        val originalMb = if (state.originalSize > 0) state.originalSize.toFloat() / (1024f * 1024f) else 100f
+                        val minSize = 0.5f
+                        val maxSize = maxOf(originalMb, sliderValue, state.targetSizeMb, 1f)
+                        val sliderFraction = if (maxSize > minSize && sliderValue > 0f) {
+                            (kotlin.math.ln(sliderValue.coerceAtLeast(minSize) / minSize) / kotlin.math.ln(maxSize / minSize)).toFloat().coerceIn(0f, 1f)
+                        } else 0.5f
+
+                        Slider(
+                            value = sliderFraction,
+                            onValueChange = { fraction ->
+                                isUserInteracting = true
+                                val calculatedSize = minSize * kotlin.math.exp(fraction * kotlin.math.ln(maxSize / minSize)).toFloat()
+                                val roundedSize = when {
+                                    fraction >= 0.995f -> maxSize
+                                    calculatedSize < 2.5f -> kotlin.math.round(calculatedSize * 10f) / 10f
+                                    calculatedSize < 10f -> kotlin.math.round(calculatedSize * 2f) / 2f
+                                    calculatedSize < 50f -> kotlin.math.round(calculatedSize)
+                                    calculatedSize < 200f -> kotlin.math.round(calculatedSize / 5f) * 5f
+                                    else -> kotlin.math.round(calculatedSize / 10f) * 10f
+                                }.coerceIn(minSize, maxSize)
+                                if (sliderValue != roundedSize) {
+                                    sliderValue = roundedSize
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                            },
+                            onValueChangeFinished = {
+                                isUserInteracting = false
+                                viewModel.setTargetSize(sliderValue)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
+                            valueRange = 0f..1f,
+                            steps = 0
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(stringResource(R.string.slider_less_space), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                            Text(stringResource(R.string.slider_balanced), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                            Text(stringResource(R.string.slider_high_quality), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.secondary)
+                        }
+                    }
+                }
+            }
+
+            if (state.originalIsHdr || state.originalBitDepth > 8) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Keep 10-bit HDR", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (state.forceSdr) "Off: tone-maps to 8-bit SDR and removes HDR metadata."
+                            else "On: files are skipped if this device has no 10-bit encoder.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    androidx.compose.material3.Switch(
+                        checked = !state.forceSdr,
+                        onCheckedChange = { viewModel.setForceSdr(!it) }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
             Text(
                 stringResource(R.string.encoding),
                 style = MaterialTheme.typography.labelLarge,
@@ -208,6 +354,7 @@ fun VideoOptionsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 val supported = state.supportedCodecs
+                val hdrForcesHevc = state.originalIsHdr || state.originalBitDepth > 8
                 supported.forEach { codec ->
                     val labelText = when (codec) {
                         androidx.media3.common.MimeTypes.VIDEO_AV1 -> stringResource(R.string.av1_high_efficiency)
@@ -215,8 +362,14 @@ fun VideoOptionsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
                         androidx.media3.common.MimeTypes.VIDEO_H264 -> stringResource(R.string.h264_compat)
                         else -> codec.substringAfter("/").uppercase()
                     }
+                    val isAvc = codec == androidx.media3.common.MimeTypes.VIDEO_H264
                     compressedge.joshattic.us.ui.components.SelectionChip(
-                        selected = state.videoCodec == codec,
+                        selected = if (hdrForcesHevc) {
+                            codec == androidx.media3.common.MimeTypes.VIDEO_H265
+                        } else {
+                            state.videoCodec == codec
+                        },
+                        enabled = !(hdrForcesHevc && isAvc),
                         onClick = { 
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                             viewModel.setVideoCodec(codec) 
@@ -224,6 +377,14 @@ fun VideoOptionsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
                         label = labelText
                     )
                 }
+            }
+            if (state.originalIsHdr || state.originalBitDepth > 8) {
+                Text(
+                    "HDR / 10-bit sources always use HEVC; H.264 is disabled.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
             }
              
             Spacer(modifier = Modifier.height(16.dp))

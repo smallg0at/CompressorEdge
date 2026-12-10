@@ -19,30 +19,49 @@ import compressedge.joshattic.us.viewmodel.CompressorViewModel
 class MainActivity : ComponentActivity() {
     private val viewModel by viewModels<CompressorViewModel>()
 
+    private fun stringUris(intent: Intent): List<Uri> {
+        val raw = intent.getStringArrayListExtra(Intent.EXTRA_STREAM)
+            ?: intent.getStringArrayExtra(Intent.EXTRA_STREAM)?.toList()
+        return raw.orEmpty()
+            .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+            .filter { it.toString().isNotBlank() }
+    }
+
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
+        val autoStart = BuildConfig.DEBUG && intent.getBooleanExtra("debug_start", false)
 
         if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("video/") == true) {
-            val uri = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
-            }
-
+            val uri = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+            }.getOrNull()
             if (uri != null) {
-                viewModel.updateSelectedUris(this, listOf(uri))
+                viewModel.updateSelectedUris(this, listOf(uri), autoStart = autoStart)
+            } else {
+                // adb testing convenience: `am --esa android.intent.extra.STREAM <uris>`
+                stringUris(intent).takeIf { it.isNotEmpty() }
+                    ?.let { viewModel.updateSelectedUris(this, it, autoStart = autoStart) }
             }
         } else if (intent.action == Intent.ACTION_SEND_MULTIPLE && intent.type?.startsWith("video/") == true) {
-            val uris = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
-            }
+            val uris = runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+            }.getOrNull()
 
             if (!uris.isNullOrEmpty()) {
-                viewModel.updateSelectedUris(this, uris.filterNotNull())
+                viewModel.updateSelectedUris(this, uris.filterNotNull(), autoStart = autoStart)
+            } else {
+                stringUris(intent).takeIf { it.isNotEmpty() }
+                    ?.let { viewModel.updateSelectedUris(this, it, autoStart = autoStart) }
             }
         }
     }
@@ -79,3 +98,4 @@ class MainActivity : ComponentActivity() {
         handleShareIntent(intent)
     }
 }
+

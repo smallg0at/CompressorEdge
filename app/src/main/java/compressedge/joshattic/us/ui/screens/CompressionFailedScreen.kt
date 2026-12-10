@@ -66,7 +66,7 @@ fun CompressionFailedScreen(state: CompressorUiState, onBack: () -> Unit, onSave
             sb.append("Target: ${state.targetResolutionHeight}p @ ${state.targetFps}fps\n")
             sb.append("Codec: ${state.videoCodec}\n")
             sb.append("Audio Codec: ${state.audioCodec}\n")
-            sb.append("Error: ${state.error ?: "File larger than original"}\n")
+            sb.append("Error: ${state.error ?: "Compression failed"}\n")
             if (state.errorLog != null) {
                 sb.append("\nStack Trace:\n${state.errorLog}")
             }
@@ -168,7 +168,7 @@ fun CompressionFailedScreen(state: CompressorUiState, onBack: () -> Unit, onSave
             )
             Spacer(modifier = Modifier.height(16.dp))
             
-            val errorText = state.error ?: stringResource(R.string.compression_larger_error)
+            val errorText = state.error ?: "Compression failed"
             
             Text(
                 errorText,
@@ -234,3 +234,4 @@ fun CompressionFailedScreen(state: CompressorUiState, onBack: () -> Unit, onSave
         }
     }
 }
+

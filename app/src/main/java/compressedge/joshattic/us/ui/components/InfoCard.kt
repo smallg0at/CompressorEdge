@@ -7,6 +7,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -87,7 +88,7 @@ fun InfoCard(state: CompressorUiState) {
                 )
                 
                 AnimatedContent(
-                    targetState = state.estimatedSize,
+                    targetState = state.estimatedSizeForMode,
                     transitionSpec = {
                          slideInVertically { it / 2 } + fadeIn() togetherWith slideOutVertically { -it / 2 } + fadeOut()
                     },
@@ -101,25 +102,15 @@ fun InfoCard(state: CompressorUiState) {
                     )
                 }
 
-                val originalMb = if (state.isBatchMode) {
-                    state.totalOriginalSizeBatch / (1024f * 1024f)
+                val originalBytes = if (state.isBatchMode) {
+                    state.totalOriginalSizeBatch
                 } else {
-                    state.originalSize / (1024f * 1024f)
-                }
-                
-                val actualEstMb = if (state.isBatchMode) {
-                    var total = 0f
-                    for (item in state.queue) {
-                        val itemOrigMb = item.originalSize / (1024f * 1024f)
-                        val pct = item.targetSizePercentageOverride ?: state.globalTargetSizePercentage
-                        total += (itemOrigMb * (pct / 100f)).coerceAtLeast(0.1f)
-                    }
-                    total
-                } else {
-                    maxOf(state.targetSizeMb, state.minimumSizeMb)
+                    state.originalSize
                 }
 
-                val pct = if (originalMb > 0) (1f - (actualEstMb / originalMb)) * 100f else 0f
+                val actualEstBytes = state.estimatedBytesForMode
+
+                val pct = if (originalBytes > 0) (1f - (actualEstBytes.toFloat() / originalBytes)) * 100f else 0f
                 val pctInt = pct.toInt()
 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -128,7 +119,7 @@ fun InfoCard(state: CompressorUiState) {
                     val targetRes = if (state.targetResolutionHeight > 0) state.targetResolutionHeight else state.originalHeight
                     val targetW = if (state.originalHeight > 0) (state.originalWidth.toFloat() / state.originalHeight * targetRes).toInt() else 0
                     val targetFps = if (state.targetFps > 0) state.targetFps else state.originalFps.toInt()
-                    
+
                     Text(
                         "${targetW}x${targetRes} • ${targetFps}fps",
                         style = MaterialTheme.typography.bodySmall,
@@ -136,7 +127,11 @@ fun InfoCard(state: CompressorUiState) {
                     )
                 }
                 
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     if (!state.isBatchMode && state.showBitrate) {
                         Text(
                             state.formattedBitrate,
@@ -145,7 +140,8 @@ fun InfoCard(state: CompressorUiState) {
                         )
                     }
 
-                    if (originalMb > 0) {
+                    if (originalBytes > 0) {
+                         val skipReason = state.estimateSkipReason
                          if (!state.isBatchMode && state.showBitrate) {
                              Text(
                                  " • ", 
@@ -154,9 +150,18 @@ fun InfoCard(state: CompressorUiState) {
                              )
                          }
                          
-                         val color = if (pctInt >= 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-                         val text = if (pctInt >= 0) "-$pctInt%" else "+${-pctInt}%"
-                         
+                         val color = when {
+                             skipReason != null -> MaterialTheme.colorScheme.onSurfaceVariant
+                             pctInt >= 0 -> MaterialTheme.colorScheme.primary
+                             else -> MaterialTheme.colorScheme.error
+                         }
+                         val text = when {
+                             skipReason != null -> "No change"
+                             pctInt > 0 -> "-$pctInt%"
+                             pctInt < 0 -> "+${-pctInt}%"
+                             else -> "0%"
+                         }
+                          
                          Text(
                             text,
                             style = MaterialTheme.typography.labelSmall,
@@ -165,7 +170,19 @@ fun InfoCard(state: CompressorUiState) {
                          )
                     }
                 }
+
+                 state.estimateSkipReason?.let { reason ->
+                     Spacer(modifier = Modifier.height(2.dp))
+                     Text(
+                         "No change - $reason",
+                         style = MaterialTheme.typography.labelSmall,
+                         color = MaterialTheme.colorScheme.outline,
+                         textAlign = androidx.compose.ui.text.style.TextAlign.End
+                     )
+                 }
             }
         }
     }
 }
+
+

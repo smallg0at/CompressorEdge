@@ -21,6 +21,12 @@ Be on the bleeding edge with Compressor Edge. Compressor Edge includes features 
 > [!TIP]
 > Looking for something more user friendly? Try the original Compressor app [here](https://github.com/JoshAtticus/Compressor)
 
+> [!NOTE]
+> This fork adds **in-place replacement** (the compressed result overwrites the
+> original file, metadata intact) and **bitrate cap / ratio / quality** modes on
+> top of Compressor Edge. See [CHANGES.md](CHANGES.md) for the pipeline, the
+> verification results and the known limits.
+
 ---
 
 ## Features
@@ -30,6 +36,8 @@ Compressor Edge contains the following features not found in Compressor:
 - Background Compression (with Live Activities & Screen-off support on Android 16+)
 - Enable All Codecs option in Settings
 - Audio Encoding Selection
+- In-place replacement (compressed result overwrites the original, metadata intact)
+- Bitrate cap / ratio / quality modes with an honest skip instead of a quality downgrade
 
 There's more to come soon, Compressor Edge is always improving.
 

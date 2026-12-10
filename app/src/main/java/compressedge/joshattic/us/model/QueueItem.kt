@@ -11,9 +11,19 @@ data class QueueItem(
     val originalAudioBitrate: Int = 0,
     val originalFps: Float = 30f,
     val originalVideoMime: String? = null,
+    val originalBitDepth: Int = 8,
+    val originalIsHdr: Boolean = false,
+    val originalRotation: Int = 0,
+    val originalColorStandard: Int = 0,
+    val originalColorTransfer: Int = 0,
+    val originalColorRange: Int = 0,
     val durationMs: Long = 0L,
     val originalName: String? = null,
-    
+    /** Real file path on shared storage, only available with all-files access. */
+    val sourcePath: String? = null,
+
+    /** Pre-computed skip reason (policy decided before enqueueing). */
+    val skipReason: String? = null,
     // Status
     val isCompressing: Boolean = false,
     val isCompleted: Boolean = false,

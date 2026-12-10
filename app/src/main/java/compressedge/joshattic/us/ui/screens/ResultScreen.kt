@@ -98,29 +98,32 @@ fun ResultScreen(
         
         Spacer(modifier = Modifier.height(24.dp))
         Text(
-            stringResource(R.string.compression_complete),
+            if (state.compressedUris.isEmpty() && state.skippedItems.isNotEmpty()) "Nothing to compress"
+            else stringResource(R.string.compression_complete),
             style = MaterialTheme.typography.headlineMedium,
             fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center
         )
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-            "${state.formattedOriginalSize} → ${state.formattedCompressedSize}",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center
-        )
-        
-        val origSize = state.totalOriginalSizeBatch
-        val reduction = if (origSize > 0) ((origSize - state.compressedSize).toFloat() / origSize * 100).toInt() else 0
-        if (reduction > 0) {
+        if (state.compressedUris.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
-                "(-$reduction%)",
+                "${state.formattedOriginalSize} → ${state.formattedCompressedSize}",
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
             )
+
+            val origSize = state.totalOriginalSizeBatch
+            val reduction = if (origSize > 0) ((origSize - state.compressedSize).toFloat() / origSize * 100).toInt() else 0
+            if (reduction > 0) {
+                Text(
+                    "(-$reduction%)",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
 
         if (state.warnings.isNotEmpty()) {
@@ -167,6 +170,26 @@ fun ResultScreen(
             }
         }
         
+        if (state.inPlaceReplace && state.compressedUris.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                "Replaced in place — name, path, file timestamps and MP4 metadata preserved.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+                textAlign = TextAlign.Center
+            )
+        }
+        if (state.skippedItems.isNotEmpty() || state.failedItems.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                "Skipped ${state.skippedItems.size} · Failed ${state.failedItems.size}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (state.failedItems.isNotEmpty()) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
         Spacer(modifier = Modifier.height(48.dp))
         
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -186,6 +209,7 @@ fun ResultScreen(
                 )
             }
             
+            if (!state.inPlaceReplace) {
             FilledTonalButton(
                 onClick = onSave,
                 modifier = Modifier.weight(1f).height(56.dp).scaleOnPress(onSave),
@@ -240,6 +264,7 @@ fun ResultScreen(
                     )
                 }
             }
+            }
         }
         
         Spacer(modifier = Modifier.height(16.dp))
@@ -271,3 +296,4 @@ fun ResultScreen(
     }
     }
 }
+

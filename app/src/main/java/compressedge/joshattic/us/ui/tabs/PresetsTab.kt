@@ -67,6 +67,31 @@ fun PresetsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
             modifier = Modifier.padding(bottom = 12.dp)
         )
 
+        if (state.inPlaceReplace) {
+            OutlinedCard(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.outlinedCardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "In-place mode",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        "Resolution and frame rate stay unchanged. Pick Cap, Ratio or Quality on the Video tab.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
         val presets = listOf(
             Triple(QualityPreset.HIGH, state.highPresetConfig.label ?: stringResource(R.string.preset_high), stringResource(R.string.preset_high_desc)),
             Triple(QualityPreset.MEDIUM, state.mediumPresetConfig.label ?: stringResource(R.string.preset_medium), stringResource(R.string.preset_medium_desc)),
@@ -79,7 +104,7 @@ fun PresetsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
                 QualityPreset.MEDIUM -> state.originalHeight >= 1080 
                 QualityPreset.LOW -> state.originalHeight >= 720
                 else -> true
-            }
+            } && !state.inPlaceReplace
 
             val selectionScale by animateFloatAsState(if (selected) 1.02f else 1f, animationSpec = ExpressiveSpatialSpring, label = "selectionScale")
             val interactionSource = remember { MutableInteractionSource() }
@@ -142,7 +167,7 @@ fun PresetsTab(state: CompressorUiState, viewModel: CompressorViewModel) {
             preset.sizeMb < (state.originalSize.toFloat() / (1024f * 1024f))
         }
 
-        if (state.showTargetSizePreset && sizePresets.isNotEmpty()) {
+        if (state.showTargetSizePreset && sizePresets.isNotEmpty() && !state.inPlaceReplace) {
             Text(
                 stringResource(R.string.target_size_limits),
                 style = MaterialTheme.typography.titleMedium,

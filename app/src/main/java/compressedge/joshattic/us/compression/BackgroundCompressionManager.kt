@@ -1,6 +1,8 @@
 package compressedge.joshattic.us.compression
 
 import android.net.Uri
+import compressedge.joshattic.us.model.FailedInfo
+import compressedge.joshattic.us.model.SkippedInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,26 +27,36 @@ object BackgroundCompressionManager {
         val errorLog: String? = null,
         val hdrWarning: String? = null,
         val currentlyCompressingUri: Uri? = null,
-        val currentlyCompressingIndex: Int = 0
+        val currentlyCompressingIndex: Int = 0,
+        val skippedItems: List<SkippedInfo> = emptyList(),
+        val failedItems: List<FailedInfo> = emptyList(),
+        val runFinished: Boolean = false,
     )
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state.asStateFlow()
 
     var pendingBatch: List<CompressionExecutor.Params> = emptyList()
+    var pendingSkipped: List<SkippedInfo> = emptyList()
+    var pendingFailed: List<FailedInfo> = emptyList()
 
     fun setRunning(originalSize: Long) {
-        _state.value = State(isRunning = true, originalSize = originalSize)
+        _state.value = State(
+            isRunning = true,
+            originalSize = originalSize,
+            skippedItems = pendingSkipped,
+            failedItems = pendingFailed,
+        )
     }
 
     fun updateProgress(progress: Float, outputSize: Long, currentUri: Uri? = null, currentIndex: Int = 0) {
-        _state.update { 
+        _state.update {
             it.copy(
-                progress = progress, 
+                progress = progress,
                 outputSize = outputSize,
                 currentlyCompressingUri = currentUri ?: it.currentlyCompressingUri,
                 currentlyCompressingIndex = currentIndex
-            ) 
+            )
         }
     }
 
@@ -52,21 +64,45 @@ object BackgroundCompressionManager {
         _state.update { it.copy(hdrWarning = message) }
     }
 
-    fun complete(uri: Uri, size: Long, uris: List<Uri> = emptyList()) {
-        val finalUris = if (uris.isNotEmpty()) uris else listOf(uri)
+    fun complete(
+        uri: Uri?,
+        size: Long,
+        uris: List<Uri> = emptyList(),
+        skipped: List<SkippedInfo> = emptyList(),
+        failed: List<FailedInfo> = emptyList(),
+    ) {
+        val finalUris = if (uris.isNotEmpty()) uris else listOfNotNull(uri)
         _state.update {
-            it.copy(isRunning = false, progress = 1f, completed = true, compressedUri = uri, compressedUris = finalUris, compressedSize = size)
+            it.copy(
+                isRunning = false,
+                progress = 1f,
+                completed = true,
+                runFinished = true,
+                compressedUri = uri ?: finalUris.firstOrNull(),
+                compressedUris = finalUris,
+                compressedSize = size,
+                skippedItems = skipped,
+                failedItems = failed,
+            )
         }
     }
 
     fun fail(error: String, errorLog: String) {
         _state.update {
-            it.copy(isRunning = false, completed = true, error = error, errorLog = errorLog)
+            it.copy(
+                isRunning = false,
+                completed = true,
+                runFinished = true,
+                error = error,
+                errorLog = errorLog,
+            )
         }
     }
 
     fun reset() {
         _state.value = State()
         pendingBatch = emptyList()
+        pendingSkipped = emptyList()
+        pendingFailed = emptyList()
     }
 }

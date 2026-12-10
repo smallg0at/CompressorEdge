@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Log
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -31,13 +32,30 @@ import compressedge.joshattic.us.R
 import compressedge.joshattic.us.compression.BackgroundCompressionManager
 import compressedge.joshattic.us.compression.BackgroundCompressionService
 import compressedge.joshattic.us.compression.CompressionExecutor
+import compressedge.joshattic.us.media.EncoderCapability
+import compressedge.joshattic.us.media.MediaProbe
+import compressedge.joshattic.us.media.VideoTech
 import compressedge.joshattic.us.model.CompressorUiState
 import compressedge.joshattic.us.model.FilenameSegment
 import compressedge.joshattic.us.model.DefaultAudioConfig
 import compressedge.joshattic.us.model.DefaultVideoConfig
+import compressedge.joshattic.us.model.FailedInfo
 import compressedge.joshattic.us.model.QualityPreset
 import compressedge.joshattic.us.model.QualityPresetConfig
+import compressedge.joshattic.us.model.QueueItem
+import compressedge.joshattic.us.model.SkippedInfo
 import compressedge.joshattic.us.model.TargetSizePreset
+import compressedge.joshattic.us.pipeline.CrashRecovery
+import compressedge.joshattic.us.pipeline.InPlaceProcessor
+import compressedge.joshattic.us.utils.WakeGuard
+import compressedge.joshattic.us.mp4.Mp4TimePatcher
+import compressedge.joshattic.us.policy.BitrateMode
+import compressedge.joshattic.us.policy.BitratePolicy
+import compressedge.joshattic.us.policy.Decision
+import compressedge.joshattic.us.policy.PolicyConfig
+import compressedge.joshattic.us.policy.QualityTier
+import compressedge.joshattic.us.utils.AllFilesAccess
+import compressedge.joshattic.us.utils.PathResolver
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
@@ -61,10 +79,21 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
 
     private data class CompressionPlan(
         val outputVideoMimeType: String,
+        val outputWidth: Int,
         val outputHeight: Int,
         val outputFps: Int,
+        val expectedRotation: Int,
+        val targetBitrate: Int,
+        val toneMapHdr: Boolean,
+        val expectedTenBit: Boolean,
+        val expectedHdr: Boolean,
+        val sourceTech: VideoTech?,
+        val sourcePath: String?,
+        val inPlace: Boolean,
         val warnings: List<String>,
-        val blockingError: String?
+        val blockingError: String?,
+        val skipReason: String? = null,
+        val policyReason: String = "",
     )
 
     private val _uiState = MutableStateFlow(CompressorUiState())
@@ -117,6 +146,14 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
         }
         val backgroundCompressionEnabled = prefs.getBoolean("background_compression_enabled", false)
         val backgroundCompressionPrompted = prefs.getBoolean("background_compression_prompted", false)
+        val inPlaceReplace = prefs.getBoolean("in_place_replace", true)
+        val bitrateMode = runCatching {
+            BitrateMode.valueOf(prefs.getString("bitrate_mode", BitrateMode.CAP.name) ?: BitrateMode.CAP.name)
+        }.getOrDefault(BitrateMode.CAP)
+        val qualityTier = runCatching {
+            QualityTier.valueOf(prefs.getString("quality_tier", QualityTier.MEDIUM.name) ?: QualityTier.MEDIUM.name)
+        }.getOrDefault(QualityTier.MEDIUM)
+        val forceSdr = prefs.getBoolean("force_sdr", false)
 
         _uiState.update { it.copy(
             totalSavedBytes = saved, 
@@ -136,7 +173,11 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
             defaultVideoConfig = defaultVideo,
             defaultAudioConfig = defaultAudio,
             filenameSegments = filenameSegments,
-            showWhatsNewDialog = showWhatsNew
+            showWhatsNewDialog = showWhatsNew,
+            inPlaceReplace = inPlaceReplace,
+            bitrateMode = bitrateMode,
+            qualityTier = qualityTier,
+            forceSdr = forceSdr
         ) }
         checkSupportedCodecs()
         checkSupportedAudioCodecs()
@@ -324,7 +365,7 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
     private var bgJob: Job? = null
     private var activeTransformer: Transformer? = null
 
-    fun updateSelectedUris(context: Context, uris: List<Uri>) {
+    fun updateSelectedUris(context: Context, uris: List<Uri>, autoStart: Boolean = false) {
         if (uris.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             val queueItems = mutableListOf<compressedge.joshattic.us.model.QueueItem>()
@@ -337,6 +378,9 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
             var firstItemVideoMime: String? = null
             var firstItemDuration = 0L
             var firstItemName: String? = null
+            var firstItemBitDepth = 8
+            var firstItemIsHdr = false
+            var firstItemRotation = 0
 
             for ((index, uri) in uris.withIndex()) {
                 var size = 0L
@@ -348,37 +392,57 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 var videoMime: String? = null
                 var duration = 0L
                 var originalName: String? = null
+                var bitDepth = 8
+                var isHdr = false
+                var rotation = 0
+                var colorStandard = 0
+                var colorTransfer = 0
+                var colorRange = 0
+                var sourcePath: String? = null
 
                 try {
-                    audioBitrate = getAudioBitrate(context, uri)
-                    val videoInfo = getVideoTrackInfo(context, uri)
-                    videoMime = videoInfo?.mimeType
                     context.contentResolver.openFileDescriptor(uri, "r")?.use {
                         size = it.statSize
                     }
-                    val retriever = android.media.MediaMetadataRetriever()
-                    retriever.setDataSource(context, uri)
-
-                    width = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                    height = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-
-                    val rotation = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                    if (rotation == 90 || rotation == 270) {
-                        val temp = width
-                        width = height
-                        height = temp
+                    val tech = MediaProbe.probeUri(context, uri)
+                    if (tech != null) {
+                        videoMime = tech.mime
+                        width = tech.displayWidth
+                        height = tech.displayHeight
+                        rotation = tech.rotation
+                        bitrate = tech.bitrate
+                        audioBitrate = tech.audioBitrate
+                        fps = if (tech.frameRate > 0f) tech.frameRate else 30f
+                        duration = tech.durationUs / 1000
+                        bitDepth = tech.bitDepth
+                        isHdr = tech.isHdr
+                        colorStandard = tech.colorStandard
+                        colorTransfer = tech.colorTransfer
+                        colorRange = tech.colorRange
+                    } else {
+                        // Fallback for containers the extractor cannot read.
+                        audioBitrate = getAudioBitrate(context, uri)
+                        val videoInfo = getVideoTrackInfo(context, uri)
+                        videoMime = videoInfo?.mimeType
+                        val retriever = android.media.MediaMetadataRetriever()
+                        retriever.setDataSource(context, uri)
+                        width = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                        height = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                        rotation = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                        if (rotation == 90 || rotation == 270) {
+                            val temp = width; width = height; height = temp
+                        }
+                        bitrate = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull() ?: 0
+                        duration = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        val fpsStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                        fps = fpsStr?.toFloatOrNull() ?: 0f
+                        if (fps <= 0f && videoInfo != null && videoInfo.frameRate > 0f) fps = videoInfo.frameRate
+                        retriever.release()
                     }
+                    if (fps <= 0f) fps = 30f
 
-                    bitrate = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toIntOrNull() ?: 0
-                    duration = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-
-                    val fpsStr = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
-                    fps = fpsStr?.toFloatOrNull() ?: 0f
-                    if (fps <= 0f && videoInfo != null && videoInfo.frameRate > 0f) {
-                        fps = videoInfo.frameRate
-                    }
-                    if (fps <= 0f) {
-                        fps = 30f
+                    if (AllFilesAccess.isGranted()) {
+                        sourcePath = PathResolver.resolve(context, uri)?.absolutePath
                     }
 
                     val cursor = context.contentResolver.query(uri, null, null, null, null)
@@ -389,12 +453,18 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                         }
                         cursor.close()
                     }
-
-                    retriever.release()
+                    if (originalName == null) {
+                        originalName = sourcePath?.let { File(it).name }
+                    }
+                    Log.i(
+                        "CEFlow",
+                        "picked uri=$uri size=$size ${width}x${height} rot=$rotation bit=$bitDepth " +
+                            "hdr=$isHdr mime=$videoMime src=$sourcePath"
+                    )
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
-                
+
                 if (index == 0) {
                     firstItemSize = size
                     firstItemWidth = width
@@ -405,10 +475,13 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                     firstItemVideoMime = videoMime
                     firstItemDuration = duration
                     firstItemName = originalName
+                    firstItemBitDepth = bitDepth
+                    firstItemIsHdr = isHdr
+                    firstItemRotation = rotation
                 }
 
                 queueItems.add(
-                    compressedge.joshattic.us.model.QueueItem(
+                    QueueItem(
                         uri = uri,
                         originalSize = size,
                         originalWidth = width,
@@ -417,8 +490,15 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                         originalAudioBitrate = audioBitrate,
                         originalFps = fps,
                         originalVideoMime = videoMime,
+                        originalBitDepth = bitDepth,
+                        originalIsHdr = isHdr,
+                        originalRotation = rotation,
+                        originalColorStandard = colorStandard,
+                        originalColorTransfer = colorTransfer,
+                        originalColorRange = colorRange,
                         durationMs = duration,
-                        originalName = originalName
+                        originalName = originalName,
+                        sourcePath = sourcePath
                     )
                 )
             }
@@ -458,6 +538,9 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                     originalAudioBitrate = firstItemAudioBitrate,
                     originalFps = firstItemFps,
                     originalVideoMime = firstItemVideoMime,
+                    originalBitDepth = firstItemBitDepth,
+                    originalIsHdr = firstItemIsHdr,
+                    originalRotation = firstItemRotation,
                     durationMs = firstItemDuration,
                     originalName = firstItemName,
                     targetSizeMb = defaultTargetMb,
@@ -482,8 +565,16 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                     errorLog = null,
                     saveSuccess = false,
                     isSaving = false,
-                    hasShared = false
+                    hasShared = false,
+                    runFinished = false,
+                    skippedItems = emptyList(),
+                    failedItems = emptyList()
                 ).autoAdjust(defaultTargetMb)
+            }
+
+            if (autoStart) {
+                // Debug/test hook: start without a UI tap so the screen can stay locked.
+                startBackgroundCompression(context)
             }
         }
     }
@@ -1057,6 +1148,26 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(globalTargetSizePercentage = percentage) }
     }
 
+    fun setInPlaceReplace(enabled: Boolean) {
+        prefs.edit { putBoolean("in_place_replace", enabled) }
+        _uiState.update { it.copy(inPlaceReplace = enabled) }
+    }
+
+    fun setBitrateMode(mode: BitrateMode) {
+        prefs.edit { putString("bitrate_mode", mode.name) }
+        _uiState.update { it.copy(bitrateMode = mode) }
+    }
+
+    fun setQualityTier(tier: QualityTier) {
+        prefs.edit { putString("quality_tier", tier.name) }
+        _uiState.update { it.copy(qualityTier = tier) }
+    }
+
+    fun setForceSdr(enabled: Boolean) {
+        prefs.edit { putBoolean("force_sdr", enabled) }
+        _uiState.update { it.copy(forceSdr = enabled) }
+    }
+
     fun setTargetSize(targetMb: Float) {
         _uiState.update { it.copy(targetSizeMb = targetMb, activePreset = QualityPreset.CUSTOM).autoAdjust(targetMb) }
     }
@@ -1317,6 +1428,7 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
             BackgroundCompressionService.stop(getApplication())
         }
         BackgroundCompressionManager.reset()
+        WakeGuard.release()
         _uiState.update { it.copy(isCompressing = false, isBackgroundCompression = false, progress = 0f) }
     }
     
@@ -1372,6 +1484,10 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 showStorageSaved = current.showStorageSaved,
                 showTargetSizePreset = current.showTargetSizePreset,
                 autoSaveToPhotos = current.autoSaveToPhotos,
+                inPlaceReplace = current.inPlaceReplace,
+                bitrateMode = current.bitrateMode,
+                qualityTier = current.qualityTier,
+                forceSdr = current.forceSdr,
                 backgroundCompressionEnabled = current.backgroundCompressionEnabled,
                 backgroundCompressionPrompted = current.backgroundCompressionPrompted,
                 customOutputTreeUri = current.customOutputTreeUri,
@@ -1398,7 +1514,7 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
 
         val currentState = _uiState.value
         val itemsToProcess = if (currentState.isBatchMode) currentState.queue else {
-            currentState.selectedUri?.let { listOf(currentState.queue.firstOrNull { q -> q.uri == it } ?: compressedge.joshattic.us.model.QueueItem(
+            currentState.selectedUri?.let { listOf(currentState.queue.firstOrNull { q -> q.uri == it } ?: QueueItem(
                 uri = it,
                 originalSize = currentState.originalSize,
                 originalWidth = currentState.originalWidth,
@@ -1407,14 +1523,21 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 originalAudioBitrate = currentState.originalAudioBitrate,
                 originalFps = currentState.originalFps,
                 originalVideoMime = currentState.originalVideoMime,
+                originalBitDepth = currentState.originalBitDepth,
+                originalIsHdr = currentState.originalIsHdr,
+                originalRotation = currentState.originalRotation,
                 durationMs = currentState.durationMs,
                 originalName = currentState.originalName
             )) } ?: emptyList()
         }
 
         if (itemsToProcess.isEmpty()) return@launch
-        
+
+        WakeGuard.acquire(context)
+
         val warningsAcc = mutableListOf<String>()
+        val skipped = mutableListOf<SkippedInfo>()
+        val failed = mutableListOf<FailedInfo>()
 
         _uiState.update {
             it.copy(
@@ -1425,19 +1548,33 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 error = null,
                 errorLog = null,
                 compressedUri = null,
+                compressedUris = emptyList(),
+                compressedSize = 0L,
                 saveSuccess = false,
                 isSaving = false,
-                warnings = emptyList()
+                warnings = emptyList(),
+                runFinished = false,
+                skippedItems = emptyList(),
+                failedItems = emptyList()
             )
         }
 
         var totalSavedThisSession = 0L
-        var anyErrors = false
         var lastUri: Uri? = null
         val completedUris = mutableListOf<Uri>()
+        val completedSizes = mutableListOf<Long>()
 
         val outputDir = File(context.cacheDir, "compressed_videos")
         outputDir.mkdirs()
+
+        if (currentState.inPlaceReplace) {
+            val dirs = itemsToProcess.mapNotNull { item ->
+                item.sourcePath?.let { File(it).parentFile }
+            }.distinctBy { it.absolutePath }
+            if (dirs.isNotEmpty()) {
+                withContext(Dispatchers.IO) { CrashRecovery.cleanupDirs(dirs) }
+            }
+        }
 
         compressionJob = viewModelScope.launch(Dispatchers.Main) {
             for ((index, item) in itemsToProcess.withIndex()) {
@@ -1452,25 +1589,57 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
 
                 val itemRequestedShortSide = item.targetResolutionHeightOverride ?: currentState.targetResolutionHeight
                 val itemRequestedFps = item.targetFpsOverride ?: currentState.targetFps
+                val itemName = item.originalName ?: "Video ${index + 1}"
 
-                val plan = withContext(Dispatchers.IO) { buildCompressionPlan(context, currentState, item.uri, itemRequestedShortSide, itemRequestedFps) }
-                if (plan.blockingError != null) {
-                    _uiState.update { it.copy(error = plan.blockingError, errorLog = null, isCompressing = false) }
-                    anyErrors = true
-                    break
+                val plan = withContext(Dispatchers.IO) {
+                    buildCompressionPlan(context, currentState, item, itemRequestedShortSide, itemRequestedFps)
                 }
-                
+
+                if (plan.skipReason != null) {
+                    Log.i("CEFlow", "skip $itemName: ${plan.skipReason}")
+                    skipped.add(SkippedInfo(itemName, plan.skipReason))
+                    _uiState.update { it.copy(skippedItems = skipped.toList()) }
+                    continue
+                }
+                if (plan.blockingError != null) {
+                    Log.w("CEFlow", "blocked $itemName: ${plan.blockingError}")
+                    failed.add(FailedInfo(itemName, plan.blockingError))
+                    _uiState.update { it.copy(failedItems = failed.toList()) }
+                    continue
+                }
+
                 warningsAcc.addAll(plan.warnings)
                 _uiState.update { it.copy(warnings = warningsAcc.distinct()) }
 
-                val baseName = item.originalName?.substringBeforeLast(".") ?: "Compressed_${System.currentTimeMillis()}_$index"
-                var outputFile = File(outputDir, "${baseName}_Compressed.mp4")
-                var counter = 1
-                while (outputFile.exists()) {
-                    outputFile = File(outputDir, "${baseName}_Compressed ($counter).mp4")
-                    counter++
+                val sourceFile = plan.sourcePath?.let { File(it) }
+                val outputFile: File
+                if (plan.inPlace && sourceFile != null) {
+                    val parent = sourceFile.parentFile ?: run {
+                        failed.add(FailedInfo(itemName, "Source has no parent directory"))
+                        continue
+                    }
+                    val free = parent.usableSpace
+                    val seconds = item.durationMs / 1000.0
+                    val audioRate = if (item.removeAudioOverride ?: currentState.removeAudio) 0L
+                    else (item.audioBitrateOverride ?: currentState.audioBitrate).toLong()
+                    val estimated = ((plan.targetBitrate + audioRate) * seconds / 8.0 * 1.15).toLong()
+                    if (free in 1..estimated) {
+                        failed.add(FailedInfo(itemName, "Not enough free space (${free / 1024 / 1024} MB free, ~${estimated / 1024 / 1024} MB needed)"))
+                        _uiState.update { it.copy(failedItems = failed.toList()) }
+                        continue
+                    }
+                    outputFile = File(parent, ".${sourceFile.name}.compressedge.tmp")
+                    outputFile.delete()
+                } else {
+                    val baseName = item.originalName?.substringBeforeLast(".") ?: "Compressed_${System.currentTimeMillis()}_$index"
+                    var candidate = File(outputDir, "${baseName}_Compressed.mp4")
+                    var counter = 1
+                    while (candidate.exists()) {
+                        candidate = File(outputDir, "${baseName}_Compressed ($counter).mp4")
+                        counter++
+                    }
+                    outputFile = candidate
                 }
-                val outputPath = outputFile.absolutePath
 
                 val itemAudioBitrate = item.audioBitrateOverride ?: currentState.audioBitrate
                 val audioBitrateToUse = if (itemAudioBitrate == 0) {
@@ -1478,75 +1647,38 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                     itemAudioBitrate
                 }
-                
-                val itemVideoMimeType = plan.outputVideoMimeType
-                val itemOutputHeight = plan.outputHeight
-                val itemOutputFps = plan.outputFps
-                
-                // Recompute targetBitrate
-                val seconds = item.durationMs / 1000.0
-                val targetSizePct = item.targetSizePercentageOverride ?: currentState.globalTargetSizePercentage
-                val itemOriginalMb = item.originalSize / (1024.0 * 1024.0)
-                val targetMbForCalculation = if (currentState.isBatchMode) {
-                    (itemOriginalMb * (targetSizePct / 100.0)).coerceAtLeast(0.1)
-                } else {
-                    currentState.targetSizeMb.toDouble()
-                }
 
-                var itemTargetBitrate = currentState.targetBitrate
-                if (currentState.isBatchMode) {
-                    val targetBits = targetMbForCalculation * 8 * 1024 * 1024
-                    val removeAudioItem = item.removeAudioOverride ?: currentState.removeAudio
-                    val audioBits = if (removeAudioItem) 0.0 else {
-                        val rate = if (itemAudioBitrate == 0) 256_000.0 else itemAudioBitrate.toDouble()
-                        rate * seconds
-                    }
-                    val overheadBits = (targetBits * 0.02) + (50 * 1024 * 8)
-                    var availableVideoBits = targetBits - audioBits - overheadBits
-                    availableVideoBits = availableVideoBits.coerceAtLeast(targetBits * 0.1)
-                    val calculated = if (seconds > 0) (availableVideoBits / seconds).toLong() else 2_000_000L
-                    
-                    // Min bitrate
-                    val origShort = if (item.originalWidth > 0 && item.originalHeight > 0) minOf(item.originalWidth, item.originalHeight) else item.originalHeight
-                    val h = if (itemRequestedShortSide > 0 && origShort > 0) minOf(itemRequestedShortSide, origShort) else origShort
-                    var base = when {
-                        h >= 2160 -> 4_000_000L
-                        h >= 1440 -> 2_500_000L
-                        h >= 1080 -> 1_500_000L
-                        h >= 720 -> 1_000_000L
-                        h >= 480 -> 500_000L
-                        h >= 360 -> 350_000L
-                        else -> 200_000L
-                    }
-                    if (itemVideoMimeType == MimeTypes.VIDEO_H265) {
-                        base = (base * 0.7).toLong()
-                    } else if (itemVideoMimeType == MimeTypes.VIDEO_AV1) {
-                        base = (base * 0.6).toLong()
-                    }
-                    val fpsVal = if (itemOutputFps > 0) itemOutputFps.toFloat() else item.originalFps
-                    val multiplier = if (fpsVal > 45) 1.5f else 1.0f
-                    val minBitrate = (base * multiplier).toLong()
-                    
-                    val original = if (item.originalBitrate > 0) item.originalBitrate.toLong() else Long.MAX_VALUE
-                    itemTargetBitrate = calculated.coerceAtLeast(minBitrate).coerceAtMost(original).toInt()
-                }
-
+                val tech = plan.sourceTech
                 val params = CompressionExecutor.Params(
                     inputUri = item.uri,
-                    outputPath = outputPath,
-                    videoMimeType = itemVideoMimeType,
-                    outputHeight = itemOutputHeight,
-                    outputFps = itemOutputFps,
-                    originalWidth = item.originalWidth,
-                    originalHeight = item.originalHeight,
-                    originalFps = item.originalFps,
-                    targetBitrate = itemTargetBitrate,
+                    outputPath = outputFile.absolutePath,
+                    videoMimeType = plan.outputVideoMimeType,
+                    outputHeight = plan.outputHeight,
+                    outputFps = plan.outputFps,
+                    originalWidth = tech?.displayWidth ?: item.originalWidth,
+                    originalHeight = tech?.displayHeight ?: item.originalHeight,
+                    originalFps = tech?.frameRate ?: item.originalFps,
+                    targetBitrate = plan.targetBitrate,
                     audioBitrate = audioBitrateToUse,
                     audioCodec = currentState.audioCodec,
                     removeAudio = item.removeAudioOverride ?: currentState.removeAudio,
                     audioVolume = item.audioVolumeOverride ?: currentState.audioVolume,
+                    bitrateMode = currentState.bitrateMode,
+                    inPlace = plan.inPlace,
+                    isHdr = tech?.isHdr == true,
+                    bitDepth = tech?.bitDepth ?: 8,
+                    forceSdr = currentState.forceSdr,
+                    rotation = tech?.rotation ?: 0,
+                    durationMs = item.durationMs,
+                    sourcePath = plan.sourcePath,
+                    sourceTech = tech,
+                    expectedWidth = plan.outputWidth,
+                    expectedHeight = plan.outputHeight,
+                    expectedRotation = plan.expectedRotation,
+                    expectedTenBit = plan.expectedTenBit,
+                    expectedHdr = plan.expectedHdr,
                     onHdrToneMap = {
-                        val warningMsg = getApplication<android.app.Application>().getString(R.string.warning_hdr_tone_mapped)
+                        val warningMsg = getApplication<Application>().getString(R.string.warning_hdr_tone_mapped)
                         if (!warningsAcc.contains(warningMsg)) {
                             warningsAcc.add(warningMsg)
                             _uiState.update { it.copy(warnings = warningsAcc.toList()) }
@@ -1555,64 +1687,104 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 )
 
                 try {
-                    val finalSize = CompressionExecutor.executeSuspend(context, params) { holder, _ ->
+                    val exportResult = CompressionExecutor.executeSuspend(context, params) { holder, _ ->
                         val overallProgress = (index.toFloat() + (holder.progress / 100f)) / itemsToProcess.size.toFloat()
                         val currentSize = if (outputFile.exists()) outputFile.length() else 0L
                         _uiState.update { it.copy(progress = overallProgress, currentOutputSize = currentSize) }
                     }
-                    
-                    val savedBytes = item.originalSize - finalSize
-                    if (savedBytes > 0) totalSavedThisSession += savedBytes
-                    val outputUri = Uri.fromFile(outputFile)
-                    lastUri = outputUri
-                    completedUris.add(outputUri)
-                    
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && _uiState.value.autoSaveToPhotos) {
-                        saveCompressedOutput(getApplication())
+
+                    if (plan.inPlace && sourceFile != null) {
+                        val result = InPlaceProcessor.replace(
+                            context,
+                            InPlaceProcessor.Request(
+                                source = sourceFile,
+                                temp = outputFile,
+                                sourceTech = tech!!,
+                                expectedWidth = plan.outputWidth,
+                                expectedHeight = plan.outputHeight,
+                                expectedRotation = plan.expectedRotation,
+                                expectedTenBit = plan.expectedTenBit,
+                                expectedHdr = plan.expectedHdr,
+                                toneMappedSdr = plan.toneMapHdr,
+                            ),
+                            exportResult.videoEncoderName,
+                        )
+                        Log.i("CEFlow", "in-place result=$result encoder=${exportResult.videoEncoderName}")
+                        when (result) {
+                            is InPlaceProcessor.Result.Replaced -> {
+                                val savedBytes = item.originalSize - result.size
+                                if (savedBytes > 0) totalSavedThisSession += savedBytes
+                                val uri = Uri.fromFile(sourceFile)
+                                lastUri = uri
+                                completedUris.add(uri)
+                                completedSizes.add(result.size)
+                            }
+                            is InPlaceProcessor.Result.Skipped -> {
+                                skipped.add(SkippedInfo(itemName, result.reason))
+                                _uiState.update { it.copy(skippedItems = skipped.toList()) }
+                            }
+                            is InPlaceProcessor.Result.Failed -> {
+                                failed.add(FailedInfo(itemName, result.message))
+                                _uiState.update { it.copy(failedItems = failed.toList()) }
+                            }
+                        }
+                    } else {
+                        val finalSize = if (outputFile.exists()) outputFile.length() else exportResult.fileSizeBytes
+                        val savedBytes = item.originalSize - finalSize
+                        if (savedBytes > 0) totalSavedThisSession += savedBytes
+                        val outputUri = Uri.fromFile(outputFile)
+                        lastUri = outputUri
+                        completedUris.add(outputUri)
+                        completedSizes.add(finalSize)
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && _uiState.value.autoSaveToPhotos) {
+                            saveCompressedOutput(getApplication())
+                        }
                     }
                 } catch (e: Exception) {
-                    if (e is androidx.media3.transformer.ExportException) {
-                        val errorMsg = CompressionExecutor.errorMessage(getApplication<android.app.Application>(), e)
-                        _uiState.update {
-                            it.copy(
-                                isCompressing = false,
-                                error = errorMsg,
-                                errorLog = e.stackTraceToString()
-                            )
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        val msg = if (e is androidx.media3.transformer.ExportException) {
+                            CompressionExecutor.errorMessage(getApplication<Application>(), e)
+                        } else {
+                            e.localizedMessage ?: "Unknown Error"
                         }
-                    } else if (e !is kotlinx.coroutines.CancellationException) {
-                        _uiState.update {
-                            it.copy(
-                                isCompressing = false,
-                                error = e.localizedMessage ?: "Unknown Error",
-                                errorLog = e.stackTraceToString()
-                            )
-                        }
+                        failed.add(FailedInfo(itemName, msg))
+                        _uiState.update { it.copy(failedItems = failed.toList(), errorLog = e.stackTraceToString()) }
+                    } else {
+                        break
                     }
-                    anyErrors = true
-                    break
+                } finally {
+                    if (!plan.inPlace && outputFile.exists() && plan.blockingError == null) {
+                        // save-as keeps the cache file; nothing to do
+                    }
                 }
             }
-            
-            if (!anyErrors && isActive) {
+
+            if (isActive) {
                 var newTotal = _uiState.value.totalSavedBytes
                 if (totalSavedThisSession > 0) {
                     newTotal += totalSavedThisSession
                     prefs.edit { putLong("total_saved_bytes", newTotal) }
                 }
-                val totalOutputSize = completedUris.sumOf { if (File(it.path!!).exists()) File(it.path!!).length() else 0L }
                 _uiState.update {
                     it.copy(
                         isCompressing = false,
                         progress = 1f,
                         compressedUri = lastUri,
                         compressedUris = completedUris,
-                        compressedSize = totalOutputSize,
-                        totalSavedBytes = newTotal
+                        compressedSize = completedSizes.sum(),
+                        totalSavedBytes = newTotal,
+                        runFinished = true,
+                        skippedItems = skipped.toList(),
+                        failedItems = failed.toList(),
+                        error = if (completedUris.isEmpty() && skipped.isEmpty() && failed.isNotEmpty()) failed.first().message else null,
+                        errorLog = if (completedUris.isEmpty() && failed.isNotEmpty()) it.errorLog else null
                     )
                 }
             }
+            WakeGuard.release()
         }
+        compressionJob?.invokeOnCompletion { WakeGuard.release() }
     }
 
     fun startBackgroundCompression(context: Context) = viewModelScope.launch(Dispatchers.Main) {
@@ -1624,7 +1796,7 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
 
         val currentState = _uiState.value
         val itemsToProcess = if (currentState.isBatchMode) currentState.queue else {
-            currentState.selectedUri?.let { listOf(currentState.queue.firstOrNull { q -> q.uri == it } ?: compressedge.joshattic.us.model.QueueItem(
+            currentState.selectedUri?.let { listOf(currentState.queue.firstOrNull { q -> q.uri == it } ?: QueueItem(
                 uri = it,
                 originalSize = currentState.originalSize,
                 originalWidth = currentState.originalWidth,
@@ -1633,6 +1805,9 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 originalAudioBitrate = currentState.originalAudioBitrate,
                 originalFps = currentState.originalFps,
                 originalVideoMime = currentState.originalVideoMime,
+                originalBitDepth = currentState.originalBitDepth,
+                originalIsHdr = currentState.originalIsHdr,
+                originalRotation = currentState.originalRotation,
                 durationMs = currentState.durationMs,
                 originalName = currentState.originalName
             )) } ?: emptyList()
@@ -1641,8 +1816,18 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
         if (itemsToProcess.isEmpty()) return@launch
 
         val warningsAcc = mutableListOf<String>()
+        val skipped = mutableListOf<SkippedInfo>()
+        val failed = mutableListOf<FailedInfo>()
         val outputDir = File(context.cacheDir, "compressed_videos")
         outputDir.mkdirs()
+
+        if (currentState.inPlaceReplace) {
+            val dirs = itemsToProcess.mapNotNull { item -> item.sourcePath?.let { File(it).parentFile } }
+                .distinctBy { it.absolutePath }
+            if (dirs.isNotEmpty()) {
+                withContext(Dispatchers.IO) { CrashRecovery.cleanupDirs(dirs) }
+            }
+        }
 
         val batchParams = mutableListOf<CompressionExecutor.Params>()
         var totalOriginalSize = 0L
@@ -1650,23 +1835,51 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
         for ((index, item) in itemsToProcess.withIndex()) {
             val itemRequestedShortSide = item.targetResolutionHeightOverride ?: currentState.targetResolutionHeight
             val itemRequestedFps = item.targetFpsOverride ?: currentState.targetFps
+            val itemName = item.originalName ?: "Video ${index + 1}"
 
-            val plan = withContext(Dispatchers.IO) { buildCompressionPlan(context, currentState, item.uri, itemRequestedShortSide, itemRequestedFps) }
+            val plan = withContext(Dispatchers.IO) {
+                buildCompressionPlan(context, currentState, item, itemRequestedShortSide, itemRequestedFps)
+            }
+            if (plan.skipReason != null) {
+                Log.i("CEFlow", "skip $itemName: ${plan.skipReason}")
+                skipped.add(SkippedInfo(itemName, plan.skipReason))
+                continue
+            }
             if (plan.blockingError != null) {
-                _uiState.update { it.copy(error = plan.blockingError, errorLog = null, isCompressing = false) }
-                return@launch
+                Log.w("CEFlow", "blocked $itemName: ${plan.blockingError}")
+                failed.add(FailedInfo(itemName, plan.blockingError))
+                continue
             }
 
             warningsAcc.addAll(plan.warnings)
-
-            val baseName = item.originalName?.substringBeforeLast(".") ?: "Compressed_${System.currentTimeMillis()}_$index"
-            var outputFile = File(outputDir, "${baseName}_Compressed.mp4")
-            var counter = 1
-            while (outputFile.exists()) {
-                outputFile = File(outputDir, "${baseName}_Compressed ($counter).mp4")
-                counter++
+            val sourceFile = plan.sourcePath?.let { File(it) }
+            val outputFile: File
+            if (plan.inPlace && sourceFile != null) {
+                val parent = sourceFile.parentFile
+                if (parent == null) {
+                    failed.add(FailedInfo(itemName, "Source has no parent directory"))
+                    continue
+                }
+                val seconds = item.durationMs / 1000.0
+                val audioRate = if (item.removeAudioOverride ?: currentState.removeAudio) 0L
+                else (item.audioBitrateOverride ?: currentState.audioBitrate).toLong()
+                val estimated = ((plan.targetBitrate + audioRate) * seconds / 8.0 * 1.15).toLong()
+                if (parent.usableSpace in 1..estimated) {
+                    failed.add(FailedInfo(itemName, "Not enough free space"))
+                    continue
+                }
+                outputFile = File(parent, ".${sourceFile.name}.compressedge.tmp")
+                outputFile.delete()
+            } else {
+                val baseName = item.originalName?.substringBeforeLast(".") ?: "Compressed_${System.currentTimeMillis()}_$index"
+                var candidate = File(outputDir, "${baseName}_Compressed.mp4")
+                var counter = 1
+                while (candidate.exists()) {
+                    candidate = File(outputDir, "${baseName}_Compressed ($counter).mp4")
+                    counter++
+                }
+                outputFile = candidate
             }
-            val outputPath = outputFile.absolutePath
 
             val itemAudioBitrate = item.audioBitrateOverride ?: currentState.audioBitrate
             val audioBitrateToUse = if (itemAudioBitrate == 0) {
@@ -1675,82 +1888,66 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 itemAudioBitrate
             }
 
-            val itemVideoMimeType = plan.outputVideoMimeType
-            val itemOutputHeight = plan.outputHeight
-            val itemOutputFps = plan.outputFps
-
-            val seconds = item.durationMs / 1000.0
-            val targetSizePct = item.targetSizePercentageOverride ?: currentState.globalTargetSizePercentage
-            val itemOriginalMb = item.originalSize / (1024.0 * 1024.0)
-            val targetMbForCalculation = if (currentState.isBatchMode) {
-                (itemOriginalMb * (targetSizePct / 100.0)).coerceAtLeast(0.1)
-            } else {
-                currentState.targetSizeMb.toDouble()
-            }
-
-            var itemTargetBitrate = currentState.targetBitrate
-            if (currentState.isBatchMode) {
-                val targetBits = targetMbForCalculation * 8 * 1024 * 1024
-                val removeAudioItem = item.removeAudioOverride ?: currentState.removeAudio
-                val audioBits = if (removeAudioItem) 0.0 else {
-                    val rate = if (itemAudioBitrate == 0) 256_000.0 else itemAudioBitrate.toDouble()
-                    rate * seconds
-                }
-                val overheadBits = (targetBits * 0.02) + (50 * 1024 * 8)
-                var availableVideoBits = targetBits - audioBits - overheadBits
-                availableVideoBits = availableVideoBits.coerceAtLeast(targetBits * 0.1)
-                val calculated = if (seconds > 0) (availableVideoBits / seconds).toLong() else 2_000_000L
-
-                val origShort = if (item.originalWidth > 0 && item.originalHeight > 0) minOf(item.originalWidth, item.originalHeight) else item.originalHeight
-                val h = if (itemRequestedShortSide > 0 && origShort > 0) minOf(itemRequestedShortSide, origShort) else origShort
-                var base = when {
-                    h >= 2160 -> 4_000_000L
-                    h >= 1440 -> 2_500_000L
-                    h >= 1080 -> 1_500_000L
-                    h >= 720 -> 1_000_000L
-                    h >= 480 -> 500_000L
-                    h >= 360 -> 350_000L
-                    else -> 200_000L
-                }
-                if (itemVideoMimeType == MimeTypes.VIDEO_H265) {
-                    base = (base * 0.7).toLong()
-                } else if (itemVideoMimeType == MimeTypes.VIDEO_AV1) {
-                    base = (base * 0.6).toLong()
-                }
-                val fpsVal = if (itemOutputFps > 0) itemOutputFps.toFloat() else item.originalFps
-                val multiplier = if (fpsVal > 45) 1.5f else 1.0f
-                val minBitrate = (base * multiplier).toLong()
-
-                val original = if (item.originalBitrate > 0) item.originalBitrate.toLong() else Long.MAX_VALUE
-                itemTargetBitrate = calculated.coerceAtLeast(minBitrate).coerceAtMost(original).toInt()
-            }
-
+            val tech = plan.sourceTech
             totalOriginalSize += item.originalSize
 
             batchParams.add(
                 CompressionExecutor.Params(
                     inputUri = item.uri,
-                    outputPath = outputPath,
-                    videoMimeType = itemVideoMimeType,
-                    outputHeight = itemOutputHeight,
-                    outputFps = itemOutputFps,
-                    originalWidth = item.originalWidth,
-                    originalHeight = item.originalHeight,
-                    originalFps = item.originalFps,
-                    targetBitrate = itemTargetBitrate,
+                    outputPath = outputFile.absolutePath,
+                    videoMimeType = plan.outputVideoMimeType,
+                    outputHeight = plan.outputHeight,
+                    outputFps = plan.outputFps,
+                    originalWidth = tech?.displayWidth ?: item.originalWidth,
+                    originalHeight = tech?.displayHeight ?: item.originalHeight,
+                    originalFps = tech?.frameRate ?: item.originalFps,
+                    targetBitrate = plan.targetBitrate,
                     audioBitrate = audioBitrateToUse,
                     audioCodec = currentState.audioCodec,
                     removeAudio = item.removeAudioOverride ?: currentState.removeAudio,
                     audioVolume = item.audioVolumeOverride ?: currentState.audioVolume,
+                    bitrateMode = currentState.bitrateMode,
+                    inPlace = plan.inPlace,
+                    isHdr = tech?.isHdr == true,
+                    bitDepth = tech?.bitDepth ?: 8,
+                    forceSdr = currentState.forceSdr,
+                    rotation = tech?.rotation ?: 0,
+                    durationMs = item.durationMs,
+                    sourcePath = plan.sourcePath,
+                    sourceTech = tech,
+                    expectedWidth = plan.outputWidth,
+                    expectedHeight = plan.outputHeight,
+                    expectedRotation = plan.expectedRotation,
+                    expectedTenBit = plan.expectedTenBit,
+                    expectedHdr = plan.expectedHdr,
                     onHdrToneMap = {
-                        val warningMsg = getApplication<android.app.Application>().getString(R.string.warning_hdr_tone_mapped)
+                        val warningMsg = getApplication<Application>().getString(R.string.warning_hdr_tone_mapped)
+                        if (!warningsAcc.contains(warningMsg)) warningsAcc.add(warningMsg)
                         BackgroundCompressionManager.setHdrWarning(warningMsg)
                     }
                 )
             )
         }
 
+        if (batchParams.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    isCompressing = false,
+                    isBackgroundCompression = false,
+                    runFinished = true,
+                    skippedItems = skipped,
+                    failedItems = failed,
+                    warnings = warningsAcc.distinct(),
+                    error = if (failed.isNotEmpty()) failed.first().message else null,
+                    progress = 0f,
+                )
+            }
+            return@launch
+        }
+
         BackgroundCompressionManager.pendingBatch = batchParams
+        BackgroundCompressionManager.pendingSkipped = skipped.toList()
+        BackgroundCompressionManager.pendingFailed = failed.toList()
 
         _uiState.update {
             it.copy(
@@ -1761,9 +1958,14 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 error = null,
                 errorLog = null,
                 compressedUri = null,
+                compressedUris = emptyList(),
+                compressedSize = 0L,
                 saveSuccess = false,
                 isSaving = false,
-                warnings = warningsAcc.distinct()
+                warnings = warningsAcc.distinct(),
+                runFinished = false,
+                skippedItems = skipped.toList(),
+                failedItems = failed.toList()
             )
         }
 
@@ -1785,12 +1987,17 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
         bgJob = viewModelScope.launch {
             BackgroundCompressionManager.state.collect { bg ->
                 when {
-                    bg.completed && bg.compressedUri != null -> {
+                    bg.completed && bg.runFinished -> {
                         val savedBytes = currentState.totalOriginalSizeBatch - bg.compressedSize
                         var newTotal = _uiState.value.totalSavedBytes
                         if (savedBytes > 0) {
                             newTotal += savedBytes
                             prefs.edit { putLong("total_saved_bytes", newTotal) }
+                        }
+                        val bgError = bg.error ?: if (bg.compressedUris.isEmpty() && bg.failedItems.isNotEmpty()) {
+                            bg.failedItems.first().message
+                        } else {
+                            null
                         }
                         _uiState.update {
                             it.copy(
@@ -1801,10 +2008,18 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                                 compressedUris = bg.compressedUris,
                                 compressedSize = bg.compressedSize,
                                 totalSavedBytes = newTotal,
-                                warnings = bg.hdrWarning?.let { w -> listOf(w) } ?: it.warnings
+                                runFinished = true,
+                                skippedItems = bg.skippedItems,
+                                failedItems = bg.failedItems,
+                                error = bgError,
+                                errorLog = bg.errorLog,
+                                warnings = bg.hdrWarning?.let { w -> (it.warnings + w).distinct() } ?: it.warnings
                             )
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && _uiState.value.autoSaveToPhotos) {
+                        if (!currentState.inPlaceReplace &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            _uiState.value.autoSaveToPhotos
+                        ) {
                             saveCompressedOutput(getApplication())
                         }
                     }
@@ -1813,6 +2028,7 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                             it.copy(
                                 isCompressing = false,
                                 isBackgroundCompression = false,
+                                runFinished = true,
                                 error = bg.error,
                                 errorLog = bg.errorLog
                             )
@@ -1925,51 +2141,193 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
     private fun buildCompressionPlan(
         context: Context,
         state: CompressorUiState,
-        inputUri: Uri,
+        item: QueueItem,
         requestedShortSide: Int = state.targetResolutionHeight,
         requestedFps: Int = state.targetFps
     ): CompressionPlan {
-        var outputMime = state.videoCodec
-        var outputFps = requestedFps
         val warnings = mutableListOf<String>()
-
-        val sourceInfo = getVideoTrackInfo(context, inputUri)
-        val sourceMime = sourceInfo?.mimeType ?: state.originalVideoMime
-        val sourceWidth = sourceInfo?.width ?: state.originalWidth
-        val sourceHeight = sourceInfo?.height ?: state.originalHeight
-        val sourceFps = if ((sourceInfo?.frameRate ?: 0f) > 0f) sourceInfo!!.frameRate else state.originalFps
-
-        if (!sourceMime.isNullOrBlank() && sourceWidth > 0 && sourceHeight > 0) {
-            val decoderSupported = isCodecConfigurationSupported(
-                mimeType = sourceMime,
-                width = sourceWidth,
-                height = sourceHeight,
-                fps = sourceFps,
-                encoder = false
+        val tech = MediaProbe.probeUri(context, item.uri)
+            ?: item.sourcePath?.let { MediaProbe.probe(it) }
+            ?: return CompressionPlan(
+                outputVideoMimeType = state.videoCodec,
+                outputWidth = item.originalWidth,
+                outputHeight = item.originalHeight,
+                outputFps = requestedFps,
+                expectedRotation = -1,
+                targetBitrate = 0,
+                toneMapHdr = false,
+                expectedTenBit = false,
+                expectedHdr = false,
+                sourceTech = null,
+                sourcePath = item.sourcePath,
+                inPlace = false,
+                warnings = warnings,
+                blockingError = getApplication<Application>().getString(
+                    if (item.originalWidth <= 0 && item.originalSize <= 0L) {
+                        R.string.error_source_unavailable
+                    } else {
+                        R.string.error_decoder_config_unsupported_details
+                    },
+                    item.originalWidth,
+                    item.originalHeight,
+                    item.originalFps,
+                    item.originalVideoMime?.substringAfter("/") ?: "?",
+                ),
             )
-            if (!decoderSupported) {
-                val (_, initialHeight) = resolveOutputDimensions(sourceWidth, sourceHeight, requestedShortSide)
-                return CompressionPlan(
-                    outputVideoMimeType = outputMime,
-                    outputHeight = initialHeight,
-                    outputFps = outputFps,
-                    warnings = warnings,
-                    blockingError = getApplication<Application>().getString(
-                        R.string.error_decoder_config_unsupported_details,
-                        sourceWidth,
-                        sourceHeight,
-                        sourceFps,
-                        sourceMime.substringAfter("/")
-                    )
+
+        if (tech.mime.equals("video/dolby-vision", ignoreCase = true)) {
+            return skipped(
+                tech,
+                item.sourcePath,
+                warnings,
+                "Dolby Vision is not supported; file kept untouched"
+            )
+        }
+
+        val decoderSupported = isCodecConfigurationSupported(
+            mimeType = tech.mime,
+            width = tech.width,
+            height = tech.height,
+            fps = if (tech.frameRate > 0f) tech.frameRate else 30f,
+            encoder = false
+        )
+        if (!decoderSupported) {
+            return CompressionPlan(
+                outputVideoMimeType = state.videoCodec,
+                outputWidth = tech.displayWidth,
+                outputHeight = tech.displayHeight,
+                outputFps = requestedFps,
+                expectedRotation = -1,
+                targetBitrate = 0,
+                toneMapHdr = false,
+                expectedTenBit = false,
+                expectedHdr = false,
+                sourceTech = tech,
+                sourcePath = item.sourcePath,
+                inPlace = false,
+                warnings = warnings,
+                blockingError = getApplication<Application>().getString(
+                    R.string.error_decoder_config_unsupported_details,
+                    tech.width,
+                    tech.height,
+                    tech.frameRate,
+                    tech.mime.substringAfter("/")
+                ),
+            )
+        }
+
+        val inPlace = state.inPlaceReplace
+        var sourcePath = item.sourcePath
+        if (inPlace) {
+            if (!AllFilesAccess.isGranted()) {
+                return blocked(
+                    tech,
+                    sourcePath,
+                    warnings,
+                    "In-place replacement needs \"All files access\". Grant it in the system settings, or switch to \"Save as copy\".",
+                )
+            }
+            if (sourcePath == null) {
+                sourcePath = PathResolver.resolve(context, item.uri)?.absolutePath
+            }
+            val sourceFile = sourcePath?.let { File(it) }
+            if (sourceFile == null || !sourceFile.isFile) {
+                return blocked(
+                    tech,
+                    sourcePath,
+                    warnings,
+                    "Cannot resolve a real file path for this item (it is not on shared storage). Use \"Save as copy\" instead.",
+                )
+            }
+            if (sourceFile.parentFile?.canWrite() != true) {
+                return blocked(tech, sourcePath, warnings, "The source folder is not writable.")
+            }
+            val patchable = runCatching { Mp4TimePatcher.readMetadata(sourceFile) }
+            patchable.onFailure {
+                return skipped(
+                    tech,
+                    sourcePath,
+                    warnings,
+                    "Not an MP4/MOV container; in-place metadata patch is unsupported for this file.",
                 )
             }
         }
 
+        val filename = item.originalName ?: sourcePath?.let { File(it).name } ?: "video"
+        val sizeBytes = when {
+            item.originalSize > 0 -> item.originalSize
+            sourcePath != null -> File(sourcePath).length()
+            else -> 0L
+        }
+
+        val audioTargetBps = when {
+            state.removeAudio -> 0
+            item.audioBitrateOverride != null -> item.audioBitrateOverride
+            state.audioBitrate == 0 -> 256_000
+            else -> state.audioBitrate
+        }
+        val effectiveVolume = item.audioVolumeOverride ?: state.audioVolume
+        val audioPassthrough = !state.removeAudio && kotlin.math.abs(effectiveVolume - 1f) < 0.001f
+
+        val tenBitEncoderAvailable =
+            if (tech.isHdr) EncoderCapability.hasHdrHevc() else EncoderCapability.hasTenBitHevc()
+
+        val legacyTargetBps = if (state.bitrateMode == BitrateMode.TARGET_SIZE) {
+            computeTargetSizeBps(item, state, tech, requestedShortSide, sizeBytes)
+        } else {
+            0
+        }
+        val policyConfig = PolicyConfig(
+            mode = state.bitrateMode,
+            ratioPercent = state.globalTargetSizePercentage.toInt(),
+            qualityTier = state.qualityTier,
+            forceSdr = state.forceSdr,
+            targetBps = legacyTargetBps,
+        )
+        val verdict = BitratePolicy.classify(
+            tech = tech,
+            sourceBitrateBps = tech.bitrate,
+            sizeBytes = sizeBytes,
+            config = policyConfig,
+            tenBitEncoderAvailable = tenBitEncoderAvailable,
+            audioPassthrough = audioPassthrough,
+            audioTargetBps = audioTargetBps,
+            outputIsHevc = state.videoCodec == MimeTypes.VIDEO_H265 || tech.isTenBit || tech.isHdr,
+        )
+        if (verdict.decision != Decision.COMPRESS) {
+            return skipped(tech, sourcePath, warnings, verdict.reason)
+        }
+
+        var outputMime = state.videoCodec
+        val mustKeepHdr = tech.isHdr && !verdict.toneMapHdr
+        if (tech.isTenBit || tech.isHdr) {
+            outputMime = MimeTypes.VIDEO_H265
+        }
+
+        var outputWidth: Int
+        var outputHeight: Int
+        var outputFps: Int
+        var expectedRotation = -1
+        if (inPlace || mustKeepHdr) {
+            outputWidth = tech.displayWidth
+            outputHeight = tech.displayHeight
+            outputFps = 0
+            if (inPlace) expectedRotation = 0
+            if (!inPlace && mustKeepHdr) {
+                warnings.add("HDR source: resolution and frame rate are kept to preserve 10-bit HDR.")
+            }
+        } else {
+            val (w, h) = resolveOutputDimensions(tech.displayWidth, tech.displayHeight, requestedShortSide)
+            outputWidth = w
+            outputHeight = h
+            outputFps = requestedFps
+        }
+
         val attemptedConfigs = mutableListOf<Triple<String, Int, Int>>()
         fun isCurrentOutputSupported(mime: String, outWidth: Int, outHeight: Int, fps: Int): Boolean {
-            val safeWidth = (if (outWidth > 0) outWidth else sourceWidth).coerceAtLeast(2)
-            val safeHeight = (if (outHeight > 0) outHeight else sourceHeight).coerceAtLeast(2)
-            val safeFps = if (fps > 0) fps else sourceFps.toInt()
+            val safeWidth = (if (outWidth > 0) outWidth else tech.displayWidth).coerceAtLeast(2)
+            val safeHeight = (if (outHeight > 0) outHeight else tech.displayHeight).coerceAtLeast(2)
+            val safeFps = if (fps > 0) fps else tech.frameRate.toInt().coerceAtLeast(1)
             var adjWidth = safeWidth
             var adjHeight = safeHeight
             if (adjWidth % 2 != 0) adjWidth -= 1
@@ -1984,14 +2342,23 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
 
-        var (currentOutputWidth, currentOutputHeight) = resolveOutputDimensions(sourceWidth, sourceHeight, requestedShortSide)
-
-        if (!isCurrentOutputSupported(outputMime, currentOutputWidth, currentOutputHeight, outputFps)) {
-            if (outputMime != MimeTypes.VIDEO_H264 && isCurrentOutputSupported(MimeTypes.VIDEO_H264, currentOutputWidth, currentOutputHeight, outputFps)) {
+        if (!isCurrentOutputSupported(outputMime, outputWidth, outputHeight, outputFps)) {
+            if (inPlace || mustKeepHdr) {
+                return blocked(
+                    tech,
+                    sourcePath,
+                    warnings,
+                    getApplication<Application>().getString(
+                        R.string.error_encoder_config_unsupported_details,
+                        "${outputMime.substringAfter("/")} ${outputWidth}x$outputHeight@$outputFps",
+                    ),
+                )
+            }
+            if (outputMime != MimeTypes.VIDEO_H264 && isCurrentOutputSupported(MimeTypes.VIDEO_H264, outputWidth, outputHeight, outputFps)) {
                 outputMime = MimeTypes.VIDEO_H264
                 warnings.add(getApplication<Application>().getString(R.string.warning_codec_fallback_h264))
             } else {
-                val origShort = if (sourceWidth > 0 && sourceHeight > 0) minOf(sourceWidth, sourceHeight) else sourceHeight
+                val origShort = minOf(tech.displayWidth, tech.displayHeight)
                 val fallbackShortSides = listOf(1080, 720, 540, 480, 360, 240)
                     .filter { it in 2..origShort }
                     .ifEmpty { listOf(origShort.coerceAtLeast(2)) }
@@ -1999,12 +2366,12 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 var supported = false
 
                 for (shortCandidate in fallbackShortSides) {
-                    val (candWidth, candHeight) = resolveOutputDimensions(sourceWidth, sourceHeight, shortCandidate)
+                    val (candWidth, candHeight) = resolveOutputDimensions(tech.displayWidth, tech.displayHeight, shortCandidate)
                     for (fpsCandidate in fallbackFps) {
                         if (isCurrentOutputSupported(MimeTypes.VIDEO_H264, candWidth, candHeight, fpsCandidate)) {
                             outputMime = MimeTypes.VIDEO_H264
-                            currentOutputWidth = candWidth
-                            currentOutputHeight = candHeight
+                            outputWidth = candWidth
+                            outputHeight = candHeight
                             outputFps = fpsCandidate
                             warnings.add(
                                 getApplication<Application>().getString(
@@ -2023,15 +2390,14 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
                 if (!supported) {
                     val attempted = attemptedConfigs
                         .joinToString(separator = ", ") { "${it.first.substringAfter("/")} ${it.second}p@${it.third}fps" }
-                    return CompressionPlan(
-                        outputVideoMimeType = outputMime,
-                        outputHeight = currentOutputHeight,
-                        outputFps = outputFps,
-                        warnings = warnings,
-                        blockingError = getApplication<Application>().getString(
+                    return blocked(
+                        tech,
+                        sourcePath,
+                        warnings,
+                        getApplication<Application>().getString(
                             R.string.error_encoder_config_unsupported_details,
                             attempted
-                        )
+                        ),
                     )
                 }
             }
@@ -2039,11 +2405,123 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
 
         return CompressionPlan(
             outputVideoMimeType = outputMime,
-            outputHeight = currentOutputHeight,
+            outputWidth = outputWidth,
+            outputHeight = outputHeight,
             outputFps = outputFps,
+            expectedRotation = expectedRotation,
+            targetBitrate = verdict.targetBps,
+            toneMapHdr = verdict.toneMapHdr,
+            expectedTenBit = verdict.targetBitDepth == 10,
+            expectedHdr = mustKeepHdr,
+            sourceTech = tech,
+            sourcePath = sourcePath,
+            inPlace = inPlace,
             warnings = warnings,
-            blockingError = null
-        )
+            blockingError = null,
+            policyReason = verdict.reason,
+        ).also {
+            Log.i(
+                "CEFlow",
+                "plan $filename mode=${state.bitrateMode} src=${tech.displayWidth}x${tech.displayHeight}" +
+                    "@${tech.frameRate} bit=${tech.bitrate} -> ${outputWidth}x$outputHeight" +
+                    "@${if (outputFps > 0) outputFps else "src"} mime=${outputMime.substringAfter('/')} " +
+                    "target=${verdict.targetBps} inPlace=$inPlace toneMap=${verdict.toneMapHdr} " +
+                    "reason=${verdict.reason}"
+            )
+        }
+    }
+
+    private fun blocked(
+        tech: VideoTech,
+        sourcePath: String?,
+        warnings: List<String>,
+        message: String,
+    ) = CompressionPlan(
+        outputVideoMimeType = MimeTypes.VIDEO_H265,
+        outputWidth = tech.displayWidth,
+        outputHeight = tech.displayHeight,
+        outputFps = 0,
+        expectedRotation = -1,
+        targetBitrate = 0,
+        toneMapHdr = false,
+        expectedTenBit = false,
+        expectedHdr = false,
+        sourceTech = tech,
+        sourcePath = sourcePath,
+        inPlace = false,
+        warnings = warnings,
+        blockingError = message,
+    )
+
+    private fun skipped(
+        tech: VideoTech,
+        sourcePath: String?,
+        warnings: List<String>,
+        reason: String,
+    ) = CompressionPlan(
+        outputVideoMimeType = tech.mime,
+        outputWidth = tech.displayWidth,
+        outputHeight = tech.displayHeight,
+        outputFps = 0,
+        expectedRotation = -1,
+        targetBitrate = 0,
+        toneMapHdr = false,
+        expectedTenBit = false,
+        expectedHdr = false,
+        sourceTech = tech,
+        sourcePath = sourcePath,
+        inPlace = false,
+        warnings = warnings,
+        blockingError = null,
+        skipReason = reason,
+        policyReason = reason,
+    )
+
+    /** Bitrate derived from the absolute target size (the legacy App behaviour). */
+    private fun computeTargetSizeBps(
+        item: QueueItem,
+        state: CompressorUiState,
+        tech: VideoTech,
+        requestedShortSide: Int,
+        sizeBytes: Long,
+    ): Int {
+        val seconds = item.durationMs / 1000.0
+        if (seconds <= 0) return 2_000_000
+        val pct = item.targetSizePercentageOverride ?: state.globalTargetSizePercentage
+        val itemMb = sizeBytes / (1024.0 * 1024.0)
+        val targetMb = if (state.isBatchMode) {
+            (itemMb * (pct / 100.0)).coerceAtLeast(0.1)
+        } else {
+            state.targetSizeMb.toDouble()
+        }
+        val targetBits = targetMb * 8 * 1024 * 1024
+        val removeAudio = item.removeAudioOverride ?: state.removeAudio
+        val audioRate = if (item.audioBitrateOverride != null) item.audioBitrateOverride
+        else if (state.audioBitrate == 0) 256_000 else state.audioBitrate
+        val audioBits = if (removeAudio) 0.0 else audioRate * seconds
+        val overheadBits = (targetBits * 0.02) + (50 * 1024 * 8)
+        var availableVideoBits = targetBits - audioBits - overheadBits
+        availableVideoBits = availableVideoBits.coerceAtLeast(targetBits * 0.1)
+        val calculated = (availableVideoBits / seconds).toLong()
+
+        val origShort = minOf(tech.displayWidth, tech.displayHeight)
+        val h = if (requestedShortSide > 0) minOf(requestedShortSide, origShort) else origShort
+        var base = when {
+            h >= 2160 -> 4_000_000L
+            h >= 1440 -> 2_500_000L
+            h >= 1080 -> 1_500_000L
+            h >= 720 -> 1_000_000L
+            h >= 480 -> 500_000L
+            h >= 360 -> 350_000L
+            else -> 200_000L
+        }
+        if (state.videoCodec == MimeTypes.VIDEO_H265) base = (base * 0.7).toLong()
+        else if (state.videoCodec == MimeTypes.VIDEO_AV1) base = (base * 0.6).toLong()
+        val fpsVal = if (state.targetFps > 0) state.targetFps.toFloat() else tech.frameRate
+        val multiplier = if (fpsVal > 45) 1.5f else 1.0f
+        val minBitrate = (base * multiplier).toLong()
+        val original = if (item.originalBitrate > 0) item.originalBitrate.toLong() else Long.MAX_VALUE
+        return calculated.coerceAtLeast(minBitrate).coerceAtMost(original).toInt()
     }
 
     private fun isCodecConfigurationSupported(
@@ -2218,3 +2696,5 @@ class CompressorViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 }
+
+
